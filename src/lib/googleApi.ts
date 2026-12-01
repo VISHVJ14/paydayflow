@@ -1,6 +1,7 @@
 import {
   BucketStatus,
   CreditFacilityStatus,
+  DEFAULT_USER_CONFIG,
   MasterPeriodMode,
   MonthlySnapshot,
   MonthlySummaryMetrics,
@@ -1066,4 +1067,152 @@ export async function updateTransactionCategoryInSheet(
       }),
     }
   );
+}
+
+/**
+ * Extracts a Google Spreadsheet ID from either a full Google Sheets URL or a raw ID.
+ */
+export function extractSpreadsheetId(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  const urlMatch = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  if (urlMatch?.[1]) return urlMatch[1];
+  if (/^[a-zA-Z0-9-_]{20,}$/.test(trimmed)) return trimmed;
+  return null;
+}
+
+/**
+ * Links an already-configured PaydayFlow Google Sheet & optional Apps Script /exec URL
+ * directly via Google Sheets API v4 (works even if the Sheet was created outside this OAuth Client ID).
+ */
+export async function linkExistingSpreadsheet(
+  accessToken: string,
+  sheetUrlOrId: string,
+  baseConfig: UserConfig = DEFAULT_USER_CONFIG,
+  optionalWebAppUrl?: string
+): Promise<StoredUserBundle> {
+  const spreadsheetId = extractSpreadsheetId(sheetUrlOrId);
+  if (!spreadsheetId) {
+    throw new Error("Please paste a valid Google Sheet URL or Spreadsheet ID.");
+  }
+
+  const meta = await googleFetch<{
+    spreadsheetUrl?: string;
+    sheets: { properties: { title: string } }[];
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=spreadsheetUrl,sheets.properties.title`,
+    accessToken
+  );
+
+  const titles = meta.sheets.map((s) => s.properties.title);
+  if (!titles.includes("_Template") && !titles.some(isMonthlyTabTitle)) {
+    throw new Error(
+      "This spreadsheet does not look like a PaydayFlow Financial Manager Sheet (missing _Template or monthly tabs)."
+    );
+  }
+
+  const ranges = [
+    "_MasterData!BZ1:CA2",
+    "'Master Dashboard'!A1",
+    "_Template!M2:O4",
+    "_Template!M18:O23",
+    "_MasterData!BS4:BU6",
+  ];
+  const query = ranges.map((r) => `ranges=${encodeURIComponent(r)}`).join("&");
+  const batch = await googleFetch<{
+    valueRanges: { values?: string[][] }[];
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${query}&valueRenderOption=UNFORMATTED_VALUE`,
+    accessToken
+  );
+
+  const metaRaw = batch.valueRanges?.[0]?.values?.[0]?.[1] || batch.valueRanges?.[0]?.values?.[0]?.[0];
+  let resolvedConfig: UserConfig = { ...baseConfig };
+  let existingScriptId: string | undefined;
+  let existingWebAppUrl = optionalWebAppUrl?.trim() || undefined;
+
+  if (metaRaw) {
+    try {
+      const parsed = JSON.parse(String(metaRaw)) as {
+        config?: UserConfig;
+        scriptId?: string;
+        webAppUrl?: string;
+      };
+      if (parsed.config) resolvedConfig = parsed.config;
+      if (parsed.scriptId) existingScriptId = parsed.scriptId;
+      if (!existingWebAppUrl && parsed.webAppUrl) existingWebAppUrl = parsed.webAppUrl;
+    } catch {
+      // fallback to reading sheet cells
+    }
+  }
+
+  if (!metaRaw) {
+    // Hydrate profile, cards, bills, and investment vehicles directly from existing Sheet
+    const titleCell = String(batch.valueRanges?.[1]?.values?.[0]?.[0] || "");
+    const nameMatch = titleCell.match(/^([A-Za-z]+)'S FINANCE HUB/i);
+    if (nameMatch?.[1] && !resolvedConfig.firstName) {
+      resolvedConfig.firstName =
+        nameMatch[1].charAt(0).toUpperCase() + nameMatch[1].slice(1).toLowerCase();
+    }
+
+    const ccRows = batch.valueRanges?.[2]?.values || [];
+    resolvedConfig.creditFacilities = resolvedConfig.creditFacilities.map((fac, idx) => {
+      const row = ccRows[idx] || [];
+      const name = String(row[0] || "").trim();
+      const limit = parseSheetNum(row[2]);
+      const disabled = !name || /\(disabled\)/i.test(name);
+      return {
+        ...fac,
+        enabled: !disabled && limit > 0,
+        name: name ? name.replace(/\s*\(disabled\)/i, "").trim() : fac.name,
+        limit: limit > 0 ? limit : fac.limit,
+      };
+    }) as UserConfig["creditFacilities"];
+
+    const billRows = batch.valueRanges?.[3]?.values || [];
+    resolvedConfig.recurringBills = resolvedConfig.recurringBills.map((bill, idx) => {
+      const row = billRows[idx] || [];
+      const label = String(row[0] || "").trim();
+      const amount = parseSheetNum(row[2]);
+      return {
+        ...bill,
+        label: label || bill.label,
+        amount: amount || 0,
+      };
+    });
+
+    const invRows = batch.valueRanges?.[4]?.values || [];
+    resolvedConfig.investmentVehicles = resolvedConfig.investmentVehicles.map((v, idx) => {
+      const row = invRows[idx] || [];
+      const name = String(row[0] || "").trim();
+      const seed = parseSheetNum(row[2]);
+      return {
+        ...v,
+        name: name || v.name,
+        openingCorpus: seed || 0,
+      };
+    }) as UserConfig["investmentVehicles"];
+  }
+
+  const provisionedAt = new Date().toISOString();
+  await saveMetadataToSheet(accessToken, spreadsheetId, {
+    config: resolvedConfig,
+    scriptId: existingScriptId,
+    webAppUrl: existingWebAppUrl,
+    provisionedAt,
+  }).catch(() => {
+    // Non-fatal if _MasterData tab was renamed
+  });
+
+  return {
+    config: resolvedConfig,
+    provisioning: {
+      spreadsheetId,
+      spreadsheetUrl:
+        meta.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
+      scriptId: existingScriptId,
+      webAppUrl: existingWebAppUrl,
+      provisionedAt,
+    },
+  };
 }

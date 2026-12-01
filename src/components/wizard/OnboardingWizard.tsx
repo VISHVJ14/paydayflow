@@ -13,6 +13,7 @@ import {
   CreditCard,
   ExternalLink,
   FlaskConical,
+  Link2,
   Loader2,
   Rocket,
   ShieldCheck,
@@ -23,6 +24,7 @@ import {
 import {
   AppsScriptApiDisabledError,
   copyAndCustomizeTemplate,
+  linkExistingSpreadsheet,
   provisionAppsScriptWebApp,
   saveMetadataToSheet,
 } from "@/lib/googleApi";
@@ -93,6 +95,41 @@ export function OnboardingWizard({
   const [copiedWebhook, setCopiedWebhook] = useState(false);
   const [copiedKeyword, setCopiedKeyword] = useState<string | null>(null);
   const [pingStatus, setPingStatus] = useState<"idle" | "testing" | "ok" | "error">("idle");
+
+  // Link Existing Setup state (Step 1)
+  const [showLinkExisting, setShowLinkExisting] = useState(false);
+  const [existingSheetInput, setExistingSheetInput] = useState(
+    initialProvisioning?.spreadsheetId || ""
+  );
+  const [existingExecInput, setExistingExecInput] = useState(
+    initialProvisioning?.webAppUrl || ""
+  );
+  const [linkingExisting, setLinkingExisting] = useState(false);
+  const [linkError, setLinkError] = useState<string | null>(null);
+
+  const handleLinkExisting = async () => {
+    setLinkError(null);
+    if (isDemoMode || !accessToken) {
+      setLinkError("Please sign in with Google first to link your personal Sheet.");
+      return;
+    }
+    setLinkingExisting(true);
+    try {
+      const linked = await linkExistingSpreadsheet(
+        accessToken,
+        existingSheetInput,
+        config,
+        existingExecInput
+      );
+      onComplete(linked.config, linked.provisioning);
+    } catch (err) {
+      setLinkError(
+        err instanceof Error ? err.message : "Could not read that Google Sheet. Check permissions."
+      );
+    } finally {
+      setLinkingExisting(false);
+    }
+  };
 
   const bucketTotal =
     config.buckets.house +
@@ -343,6 +380,77 @@ export function OnboardingWizard({
           {/* STEP 1: Profile & Banks */}
           {step === 1 && (
             <div className="space-y-4">
+              {/* Quick Link Existing Google Sheet & Apps Script Banner */}
+              <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/8 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Link2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                    <span className="text-xs font-bold text-[var(--pf-text)]">
+                      Already set up your Google Sheet, Apps Script & Shortcuts?
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowLinkExisting((v) => !v)}
+                    className="rounded-xl bg-emerald-600 px-3 py-1.5 text-[11px] font-bold text-white transition hover:bg-emerald-500"
+                  >
+                    {showLinkExisting ? "Hide" : "Link Existing Sheet"}
+                  </button>
+                </div>
+
+                {showLinkExisting && (
+                  <div className="mt-3 space-y-2.5 border-t border-emerald-500/20 pt-3">
+                    <div>
+                      <label className="text-[11px] font-bold text-[var(--pf-text)]">
+                        Existing Google Sheet URL or Spreadsheet ID
+                      </label>
+                      <input
+                        type="text"
+                        value={existingSheetInput}
+                        onChange={(e) => setExistingSheetInput(e.target.value)}
+                        placeholder="https://docs.google.com/spreadsheets/d/.../edit or Sheet ID"
+                        className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3 py-2 text-xs text-[var(--pf-text)] focus:border-emerald-500 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-bold text-[var(--pf-text)]">
+                        Existing Apps Script Webhook URL (optional)
+                      </label>
+                      <input
+                        type="url"
+                        value={existingExecInput}
+                        onChange={(e) => setExistingExecInput(e.target.value)}
+                        placeholder="https://script.google.com/macros/s/.../exec"
+                        className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3 py-2 text-xs text-[var(--pf-text)] focus:border-emerald-500 focus:outline-none"
+                      />
+                    </div>
+                    {linkError && (
+                      <p className="text-xs font-semibold text-red-600 dark:text-red-400">
+                        {linkError}
+                      </p>
+                    )}
+                    <button
+                      type="button"
+                      disabled={linkingExisting || !existingSheetInput.trim()}
+                      onClick={handleLinkExisting}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 py-2.5 text-xs font-bold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                    >
+                      {linkingExisting ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <span>Reading & Linking Sheet...</span>
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          <span>Verify & Link Existing Setup</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div className="sm:col-span-1">
                   <label className="text-xs font-bold text-[var(--pf-text)]">First Name</label>
