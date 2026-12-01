@@ -1117,10 +1117,10 @@ export function OnboardingWizard({
                       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
                       <div>
                         <h4 className="text-xs font-extrabold text-amber-950 dark:text-amber-200">
-                          Turn ON Google Apps Script API (1-Time Google Toggle)
+                          Turn ON Google Apps Script API (1-Tap Mobile Safari Toggle)
                         </h4>
                         <p className="mt-0.5 text-[11px] text-amber-900/80 dark:text-amber-300/80">
-                          Your personal Google Sheet is ready! Google requires you to toggle Apps Script API ON once before automated deployment can proceed.
+                          Your personal Google Sheet is ready! No desktop needed: tap Step 1 to open Google&apos;s settings toggle in Safari, switch <strong>Google Apps Script API</strong> ON, then return and tap Step 2.
                         </p>
                       </div>
                     </div>
@@ -1149,7 +1149,7 @@ export function OnboardingWizard({
                         onClick={() => setManualMode((v) => !v)}
                         className="rounded-xl border border-amber-500/50 px-3 py-2 text-xs font-bold text-amber-900 dark:text-amber-200"
                       >
-                        Manual 30-Second Deploy
+                        Desktop / Paste /exec Fallback
                       </button>
                     </div>
 
