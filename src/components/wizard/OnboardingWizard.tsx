@@ -27,6 +27,7 @@ import {
   linkExistingSpreadsheet,
   provisionAppsScriptWebApp,
   saveMetadataToSheet,
+  syncConfigToExistingSheet,
 } from "@/lib/googleApi";
 import { generateAppsScript } from "@/lib/appsScriptGenerator";
 import { parseBankSMSPreview } from "@/lib/smsParserPreview";
@@ -1233,35 +1234,59 @@ export function OnboardingWizard({
               <span>Back</span>
             </button>
 
-            {step < 5 ? (
-              <button
-                type="button"
-                disabled={step === 4 && bucketTotal !== 100}
-                onClick={() => setStep((s) => Math.min(5, s + 1) as 1 | 2 | 3 | 4 | 5)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-5 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-500 disabled:opacity-40"
-              >
-                <span>Continue</span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={!provisioning && !isDemoMode}
-                onClick={() => {
-                  const finalProv = provisioning || {
-                    spreadsheetId: "demo-sheet-id",
-                    spreadsheetUrl: "https://docs.google.com/spreadsheets/",
-                    webAppUrl: "https://script.google.com/macros/s/demo-paydayflow/exec",
-                    provisionedAt: new Date().toISOString(),
-                  };
-                  onComplete(config, finalProv);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-5 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-500 disabled:opacity-40"
-              >
-                <CheckCircle2 className="h-4 w-4" />
-                <span>Launch PaydayFlow</span>
-              </button>
-            )}
+            <div className="flex items-center gap-2">
+              {initialProvisioning && step < 5 && (
+                <button
+                  type="button"
+                  disabled={step === 4 && bucketTotal !== 100}
+                  onClick={async () => {
+                    if (!isDemoMode && accessToken && initialProvisioning.spreadsheetId) {
+                      await syncConfigToExistingSheet(
+                        accessToken,
+                        initialProvisioning.spreadsheetId,
+                        config,
+                        initialProvisioning
+                      ).catch(() => {});
+                    }
+                    onComplete(config, initialProvisioning);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-500/15 disabled:opacity-40 dark:text-emerald-300"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  <span>Save & Sync to Sheet</span>
+                </button>
+              )}
+
+              {step < 5 ? (
+                <button
+                  type="button"
+                  disabled={step === 4 && bucketTotal !== 100}
+                  onClick={() => setStep((s) => Math.min(5, s + 1) as 1 | 2 | 3 | 4 | 5)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-5 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-500 disabled:opacity-40"
+                >
+                  <span>Continue</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!provisioning && !isDemoMode}
+                  onClick={() => {
+                    const finalProv = provisioning || {
+                      spreadsheetId: "demo-sheet-id",
+                      spreadsheetUrl: "https://docs.google.com/spreadsheets/",
+                      webAppUrl: "https://script.google.com/macros/s/demo-paydayflow/exec",
+                      provisionedAt: new Date().toISOString(),
+                    };
+                    onComplete(config, finalProv);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-5 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-500 disabled:opacity-40"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  <span>Launch PaydayFlow</span>
+                </button>
+              )}
+            </div>
           </div>
         </motion.div>
       </AnimatePresence>

@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Smartphone,
   Sun,
+  Trash2,
   X,
 } from "lucide-react";
 import { ProvisioningState, UserConfig } from "@/types/finance";
@@ -25,6 +26,7 @@ interface SettingsModalProps {
   isDemoMode: boolean;
   onRerunWizard: () => void;
   onSignOut: () => void;
+  onWipeLocalData: () => void;
 }
 
 const SHORTCUT_MANUAL =
@@ -44,6 +46,7 @@ export function SettingsModal({
   isDemoMode,
   onRerunWizard,
   onSignOut,
+  onWipeLocalData,
 }: SettingsModalProps) {
   const [copiedWebhook, setCopiedWebhook] = useState(false);
 
@@ -209,10 +212,22 @@ export function SettingsModal({
                     onClose();
                     onSignOut();
                   }}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-red-500/10 py-2.5 text-xs font-bold text-red-600 transition hover:bg-red-500/15 dark:text-red-400"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-2xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] py-2.5 text-xs font-bold text-[var(--pf-text)] transition hover:border-amber-500/40"
                 >
                   <LogOut className="h-3.5 w-3.5" />
-                  <span>Lock / Sign Out (Wipe Local State)</span>
+                  <span>Sign Out (Keep Linked Sheet)</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onWipeLocalData();
+                  }}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-red-500/10 py-2.5 text-xs font-bold text-red-600 transition hover:bg-red-500/15 dark:text-red-400"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Reset & Wipe Local Data</span>
                 </button>
               </div>
             </div>

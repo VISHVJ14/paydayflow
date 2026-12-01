@@ -3,8 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   appendTransactionToSheet,
+  deleteTransactionRowInSheet,
   fetchSyncedFinanceData,
   updateTransactionCategoryInSheet,
+  updateTransactionRowInSheet,
 } from "@/lib/googleApi";
 import { buildDemoSnapshot } from "@/lib/demoData";
 import { parseManualEntryPreview } from "@/lib/smsParserPreview";
@@ -303,6 +305,61 @@ export function useFinanceSync({
     [accessToken, isDemoMode, snapshot.tabName, spreadsheetId, syncNow]
   );
 
+  const editTransaction = useCallback(
+    async (rowIndex: number, updated: Omit<TransactionRow, "rowIndex">) => {
+      setSnapshot((prev) => ({
+        ...prev,
+        transactions: prev.transactions.map((t) =>
+          t.rowIndex === rowIndex ? { ...updated, rowIndex } : t
+        ),
+      }));
+
+      if (!isDemoMode && accessToken && spreadsheetId) {
+        try {
+          await updateTransactionRowInSheet(
+            accessToken,
+            spreadsheetId,
+            snapshot.tabName,
+            rowIndex,
+            updated
+          );
+          setTimeout(() => {
+            syncNow();
+          }, 700);
+        } catch (err) {
+          setSyncError(err instanceof Error ? err.message : "Failed to update transaction in Sheet");
+        }
+      }
+    },
+    [accessToken, isDemoMode, snapshot.tabName, spreadsheetId, syncNow]
+  );
+
+  const deleteTransaction = useCallback(
+    async (rowIndex: number) => {
+      setSnapshot((prev) => ({
+        ...prev,
+        transactions: prev.transactions.filter((t) => t.rowIndex !== rowIndex),
+      }));
+
+      if (!isDemoMode && accessToken && spreadsheetId) {
+        try {
+          await deleteTransactionRowInSheet(
+            accessToken,
+            spreadsheetId,
+            snapshot.tabName,
+            rowIndex
+          );
+          setTimeout(() => {
+            syncNow();
+          }, 700);
+        } catch (err) {
+          setSyncError(err instanceof Error ? err.message : "Failed to delete transaction in Sheet");
+        }
+      }
+    },
+    [accessToken, isDemoMode, snapshot.tabName, spreadsheetId, syncNow]
+  );
+
   const recordDailyBudgetCheck = useCallback((stayedOnBudget: boolean) => {
     const today = new Date().toISOString().slice(0, 10);
     setDailyChecks((prev) => {
@@ -366,6 +423,8 @@ export function useFinanceSync({
     changePeriodMode,
     logQuickEntry,
     updateTransactionCategory,
+    editTransaction,
+    deleteTransaction,
     recordDailyBudgetCheck,
   };
 }

@@ -28,6 +28,7 @@ import {
   OAuthSession,
   requestGoogleAccessToken,
   saveStoredUserBundle,
+  signOutSessionOnly,
 } from "@/lib/googleApi";
 import {
   DEFAULT_USER_CONFIG,
@@ -177,6 +178,15 @@ export default function PaydayFlowApp() {
   };
 
   const handleSignOut = () => {
+    signOutSessionOnly();
+    setSession(null);
+    setIsDemoMode(false);
+    setProvisioning(null);
+    setConfig(DEFAULT_USER_CONFIG);
+    setShowWizard(false);
+  };
+
+  const handleWipeLocalData = () => {
     clearAllLocalState();
     setSession(null);
     setIsDemoMode(false);
@@ -358,6 +368,8 @@ export default function PaydayFlowApp() {
             snapshot={sync.snapshot}
             config={config}
             onUpdateCategory={sync.updateTransactionCategory}
+            onEditTransaction={sync.editTransaction}
+            onDeleteTransaction={sync.deleteTransaction}
           />
         )}
 
@@ -416,6 +428,7 @@ export default function PaydayFlowApp() {
         isDemoMode={isDemoMode}
         onRerunWizard={() => setShowWizard(true)}
         onSignOut={handleSignOut}
+        onWipeLocalData={handleWipeLocalData}
       />
     </div>
   );
