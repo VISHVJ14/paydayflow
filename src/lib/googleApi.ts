@@ -43,6 +43,16 @@ export class AppsScriptApiDisabledError extends Error {
   }
 }
 
+export class TemplateCopyRestrictedError extends Error {
+  copyUrl: string;
+
+  constructor(message: string, copyUrl: string) {
+    super(message);
+    this.name = "TemplateCopyRestrictedError";
+    this.copyUrl = copyUrl;
+  }
+}
+
 export interface OAuthSession {
   accessToken: string;
   expiresAt: number;
@@ -404,33 +414,55 @@ export async function copyAndCustomizeTemplate(
   config: UserConfig
 ): Promise<{ spreadsheetId: string; spreadsheetUrl: string }> {
   const ownerTitle = `${config.firstName.trim() || "My"} Financial Manager`;
-  const copied = await googleFetch<{ id: string; webViewLink?: string }>(
-    `https://www.googleapis.com/drive/v3/files/${STARTER_TEMPLATE_SHEET_ID}/copy?fields=id,webViewLink`,
-    accessToken,
-    {
-      method: "POST",
-      body: JSON.stringify({
-        name: ownerTitle,
-        appProperties: { paydayflow: "true" },
-      }),
+  let spreadsheetId = "";
+  let spreadsheetUrl = "";
+
+  try {
+    const copied = await googleFetch<{ id: string; webViewLink?: string }>(
+      `https://www.googleapis.com/drive/v3/files/${STARTER_TEMPLATE_SHEET_ID}/copy?fields=id,webViewLink`,
+      accessToken,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          name: ownerTitle,
+          appProperties: { paydayflow: "true" },
+        }),
+      }
+    );
+    spreadsheetId = copied.id;
+    spreadsheetUrl =
+      copied.webViewLink || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
+  } catch (err) {
+    const status = (err as { status?: number }).status;
+    if (status === 404 || status === 403 || (err instanceof Error && /not found/i.test(err.message))) {
+      throw new TemplateCopyRestrictedError(
+        "Google Drive restricted automatic copying of the starter template under minimal privacy scopes.",
+        `https://docs.google.com/spreadsheets/d/${STARTER_TEMPLATE_SHEET_ID}/copy`
+      );
     }
-  );
+    throw err;
+  }
 
-  const spreadsheetId = copied.id;
-  const spreadsheetUrl =
-    copied.webViewLink || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
+  await customizeSpreadsheetWithConfig(accessToken, spreadsheetId, config);
+  return { spreadsheetId, spreadsheetUrl };
+}
 
-  // Inspect _Template!M18:P38 & _MasterData!V4:X4 dynamically so we never overwrite formulas
+export async function customizeSpreadsheetWithConfig(
+  accessToken: string,
+  spreadsheetId: string,
+  config: UserConfig
+): Promise<{ spreadsheetId: string; spreadsheetUrl: string }> {
   const inspectRes = await googleFetch<{
     valueRanges: { range: string; values?: string[][] }[];
   }>(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=${encodeURIComponent(
-      "_Template!M31:P38"
-    )}&ranges=${encodeURIComponent("_MasterData!V4:X4")}&valueRenderOption=FORMULA`,
+      "_Template!M16:P38"
+    )}&ranges=${encodeURIComponent("_MasterData!BL1:BV6")}&valueRenderOption=FORMULA`,
     accessToken
   );
 
-  const bucketGrid = inspectRes.valueRanges?.[0]?.values || [];
+  const templateAllocGrid = inspectRes.valueRanges?.[0]?.values || [];
+  const masterMetaGrid = inspectRes.valueRanges?.[1]?.values || [];
   const dataUpdates: { range: string; values: (string | number)[][] }[] = [];
 
   // 1. Master Dashboard!A1 title
@@ -450,17 +482,26 @@ export async function copyAndCustomizeTemplate(
     values: config.creditFacilities.map((f) => [f.enabled ? Number(f.limit) || 0 : 0]),
   });
 
-  // 3. _Template Fixed Recurring Bills Labels (M18:M23) & Amounts (O18:O23)
+  // 3. _Template Fixed Recurring Bills (find first 6 Fixed / Auto-Debit rows dynamically)
+  let billStartRow = 17;
+  for (let r = 0; r < templateAllocGrid.length; r++) {
+    const label = String(templateAllocGrid[r]?.[0] || "");
+    const kind = String(templateAllocGrid[r]?.[1] || "");
+    if (/fixed/i.test(kind) || /^rent$/i.test(label)) {
+      billStartRow = 16 + r;
+      break;
+    }
+  }
   dataUpdates.push({
-    range: "_Template!M18:M23",
+    range: `_Template!M${billStartRow}:M${billStartRow + 5}`,
     values: config.recurringBills.slice(0, 6).map((b) => [b.label]),
   });
   dataUpdates.push({
-    range: "_Template!O18:O23",
+    range: `_Template!O${billStartRow}:O${billStartRow + 5}`,
     values: config.recurringBills.slice(0, 6).map((b) => [Number(b.amount) || 0]),
   });
 
-  // 4. Patch 5-Bucket Split percentages safely by finding numeric percentage cells in M31:P38
+  // 4. Patch 5-Bucket Split percentages safely by finding numeric 0.35 row in M16:P38
   const bucketShares = [
     config.buckets.house / 100,
     config.buckets.investment / 100,
@@ -470,9 +511,9 @@ export async function copyAndCustomizeTemplate(
   ];
   let pctColOffset = -1;
   let pctStartRowOffset = -1;
-  for (let r = 0; r < bucketGrid.length; r++) {
-    for (let c = 0; c < (bucketGrid[r]?.length || 0); c++) {
-      const val = Number(bucketGrid[r][c]);
+  for (let r = 0; r < templateAllocGrid.length; r++) {
+    for (let c = 0; c < (templateAllocGrid[r]?.length || 0); c++) {
+      const val = Number(templateAllocGrid[r][c]);
       if (Math.abs(val - 0.35) < 0.01) {
         pctColOffset = c;
         pctStartRowOffset = r;
@@ -483,7 +524,7 @@ export async function copyAndCustomizeTemplate(
   }
   if (pctColOffset !== -1 && pctStartRowOffset !== -1) {
     const colLetter = ["M", "N", "O", "P"][pctColOffset];
-    const startSheetRow = 31 + pctStartRowOffset;
+    const startSheetRow = 16 + pctStartRowOffset;
     if (colLetter) {
       dataUpdates.push({
         range: `_Template!${colLetter}${startSheetRow}:${colLetter}${startSheetRow + 4}`,
@@ -492,25 +533,38 @@ export async function copyAndCustomizeTemplate(
     }
   }
 
-  // 5. _MasterData Credit Facilities (BL4:BL6, BO4:BO6) & Investment Vehicles (BS4:BS6, BU4:BU6)
+  // 5. _MasterData Credit Facilities (BL:BO) & Investment Vehicles (BS:BU) dynamically
+  let masterRowStart = 2;
+  for (let r = 0; r < masterMetaGrid.length; r++) {
+    const blVal = String(masterMetaGrid[r]?.[0] || "").trim();
+    const bsVal = String(masterMetaGrid[r]?.[7] || "").trim();
+    if (
+      (blVal && !/^facility$/i.test(blVal)) ||
+      (bsVal && !/^investment vehicle$/i.test(bsVal))
+    ) {
+      masterRowStart = r + 1;
+      break;
+    }
+  }
+
   dataUpdates.push({
-    range: "_MasterData!BL4:BL6",
+    range: `_MasterData!BL${masterRowStart}:BL${masterRowStart + 2}`,
     values: config.creditFacilities.map((f) => [f.name]),
   });
   dataUpdates.push({
-    range: "_MasterData!BO4:BO6",
+    range: `_MasterData!BO${masterRowStart}:BO${masterRowStart + 2}`,
     values: config.creditFacilities.map((f) => [f.enabled ? Number(f.limit) || 0 : 0]),
   });
   dataUpdates.push({
-    range: "_MasterData!BS4:BS6",
+    range: `_MasterData!BS${masterRowStart}:BS${masterRowStart + 2}`,
     values: config.investmentVehicles.map((v) => [v.name]),
   });
   dataUpdates.push({
-    range: "_MasterData!BU4:BU6",
+    range: `_MasterData!BU${masterRowStart}:BU${masterRowStart + 2}`,
     values: config.investmentVehicles.map((v) => [Number(v.openingCorpus) || 0]),
   });
 
-  // 6. Hidden metadata in _MasterData!BZ1:CA1 for zero-DB cross-device sync
+  // 6. Hidden metadata in _MasterData!BZ1:CA1
   dataUpdates.push({
     range: "_MasterData!BZ1:CA1",
     values: [
@@ -536,11 +590,13 @@ export async function copyAndCustomizeTemplate(
     }
   );
 
-  // Ensure initial active month tab exists at Tab 2
   const initialTab = formatMonthTabName(new Date(), config.timezone);
   await ensureMonthTabExists(accessToken, spreadsheetId, initialTab);
 
-  return { spreadsheetId, spreadsheetUrl };
+  return {
+    spreadsheetId,
+    spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
+  };
 }
 
 export async function saveMetadataToSheet(
@@ -774,7 +830,7 @@ export async function fetchSyncedFinanceData(
     `${qTab}!J1:K11`,
     `${qTab}!M1:P4`,
     `${qTab}!M8:P44`,
-    "_MasterData!BS4:BV6",
+    "_MasterData!BS1:BV6",
     "_MasterData!A4:AD245",
   ];
 
@@ -921,41 +977,87 @@ export async function fetchSyncedFinanceData(
     pickAmountInRow(findAllocRowByLabel(/final|distributable|allocation\s*fund/i, 13)) ||
     Math.max(0, totalAvailable - totalRecurringAndDebts);
 
-  // Bills M18:P26 (rows 18..26)
+  // Bills M16:P27 (label-driven so rows 16..26 across template versions match reliably)
   const bills: RecurringBillStatus[] = [];
-  for (let r = 18; r <= 26; r++) {
+  for (let r = 16; r <= 27; r++) {
     const row = allocRow(r);
     const label = String(row[0] || "").trim();
-    if (!label || /^(recurring|bills|fixed|credit dues|status|total)/i.test(label)) continue;
+    const rowType = String(row[1] || "").trim();
+    if (
+      !label ||
+      /^(recurring|item|bills|fixed|credit dues|status|total)/i.test(label)
+    ) {
+      continue;
+    }
+    const isBillRow =
+      /fixed|variable liability/i.test(rowType) || (r >= 17 && r <= 26);
+    if (!isBillRow) continue;
+
     const amount = pickAmountInRow(row);
     const status = amount <= 0 ? "N/A" : normalizeStatus(row[3] ?? row[2]);
     bills.push({
       label,
       amount,
       status,
-      isCreditDue: r >= 24,
+      isCreditDue: /variable liability/i.test(rowType) || r >= 23,
     });
   }
 
-  // 5-Bucket Split M31:P38 (reads actual percentages & amounts directly from Sheet if present)
+  // 5-Bucket Split M28:P38 (matched by label in Col M, with Destination Account read directly from Col P)
   const bucketDefs: {
     key: BucketStatus["key"];
     label: string;
+    matcher: RegExp;
     pct: number;
-    bank: BucketStatus["targetBank"];
-    row: number;
+    defaultBank: string;
+    isSavingsSide: boolean;
   }[] = [
-    { key: "house", label: "House Expenses", pct: config.buckets.house, bank: "Spending Bank", row: 32 },
-    { key: "investment", label: "Investment", pct: config.buckets.investment, bank: "Savings / RD Bank", row: 33 },
-    { key: "travel", label: "Travel", pct: config.buckets.travel, bank: "Spending Bank", row: 34 },
-    { key: "guiltFree", label: "Guilt-Free", pct: config.buckets.guiltFree, bank: "Spending Bank", row: 35 },
-    { key: "savings", label: "Savings & Emergency", pct: config.buckets.savings, bank: "Savings / RD Bank", row: 36 },
+    {
+      key: "house",
+      label: "House Expenses",
+      matcher: /^house\s*expenses?/i,
+      pct: config.buckets.house,
+      defaultBank: config.spendingBankName || "Spending Bank",
+      isSavingsSide: false,
+    },
+    {
+      key: "investment",
+      label: "Investment",
+      matcher: /^investment/i,
+      pct: config.buckets.investment,
+      defaultBank: config.salaryBankName || "Savings / RD Bank",
+      isSavingsSide: true,
+    },
+    {
+      key: "travel",
+      label: "Travel",
+      matcher: /^travel/i,
+      pct: config.buckets.travel,
+      defaultBank: config.spendingBankName || "Spending Bank",
+      isSavingsSide: false,
+    },
+    {
+      key: "guiltFree",
+      label: "Guilt-Free",
+      matcher: /^guilt/i,
+      pct: config.buckets.guiltFree,
+      defaultBank: config.spendingBankName || "Spending Bank",
+      isSavingsSide: false,
+    },
+    {
+      key: "savings",
+      label: "Savings & Emergency",
+      matcher: /^savings\s*&?\s*emergency/i,
+      pct: config.buckets.savings,
+      defaultBank: config.salaryBankName || "Savings / RD Bank",
+      isSavingsSide: true,
+    },
   ];
 
   const buckets: BucketStatus[] = bucketDefs.map((def) => {
-    const row = allocRow(def.row);
+    const row =
+      allocGrid.find((r) => def.matcher.test(String(r?.[0] || "").trim())) || [];
     let pct = def.pct;
-    // Detect percentage share in column N (idx 1) or O (idx 2)
     for (const pIdx of [1, 2]) {
       const raw = row[pIdx];
       if (raw !== undefined && raw !== null && String(raw).trim() !== "") {
@@ -966,13 +1068,21 @@ export async function fetchSyncedFinanceData(
         }
       }
     }
-    const allocatedFromSheet = parseSheetNum(row[2]) || parseSheetNum(row[3]);
+    const allocatedFromSheet = parseSheetNum(row[2]);
     const allocated =
       allocatedFromSheet > 0 ? allocatedFromSheet : Math.round((finalAllocationFund * pct) / 100);
+    const destFromSheet = String(row[3] || "").trim();
+    const targetBank = destFromSheet || def.defaultBank;
+    const isSavingsSide =
+      def.isSavingsSide || /rd|sav|icici/i.test(targetBank);
+
     let spent = 0;
-    if (def.key === "house") spent = summary.fixedLiabilities;
-    else if (def.key === "investment") spent = summary.netInvestments;
-    else if (def.key === "travel") {
+    if (def.key === "house") {
+      // Only non-recurring / household expenses if tracked, or 0 if recurring bills were deducted pre-bucket
+      spent = 0;
+    } else if (def.key === "investment") {
+      spent = summary.netInvestments;
+    } else if (def.key === "travel") {
       spent = transactions
         .filter((t) => t.type === "Debit" && t.category === "Transport & Fuel")
         .reduce((s, t) => s + t.amount, 0);
@@ -987,26 +1097,37 @@ export async function fetchSyncedFinanceData(
         )
         .reduce((s, t) => s + t.amount, 0);
     }
+
     return {
       key: def.key,
       label: String(row[0] || def.label),
       percentage: pct,
-      targetBank: def.bank,
+      targetBank,
+      isSavingsSide,
       allocated,
       spent,
       remaining: Math.max(0, allocated - spent),
     };
   });
 
+  // Read Transfer Total rows directly from allocGrid
+  const transferRows = allocGrid.filter((r) =>
+    /^transfer\s*total/i.test(String(r?.[0] || "").trim())
+  );
+  const spendingTransferRow =
+    transferRows.find((r) => !/rd|sav/i.test(String(r?.[0] || ""))) || transferRows[0];
+  const savingsTransferRow =
+    transferRows.find((r) => /rd|sav/i.test(String(r?.[0] || ""))) || transferRows[1];
+
   const spendingPct = buckets
-    .filter((b) => b.targetBank === "Spending Bank")
+    .filter((b) => !b.isSavingsSide)
     .reduce((s, b) => s + b.percentage, 0);
   const savingsPct = buckets
-    .filter((b) => b.targetBank === "Savings / RD Bank")
+    .filter((b) => b.isSavingsSide)
     .reduce((s, b) => s + b.percentage, 0);
 
-  const sheetSpendingTotal = pickAmountInRow(allocRow(37));
-  const sheetSavingsTotal = pickAmountInRow(allocRow(38));
+  const sheetSpendingTotal = spendingTransferRow ? pickAmountInRow(spendingTransferRow) : 0;
+  const sheetSavingsTotal = savingsTransferRow ? pickAmountInRow(savingsTransferRow) : 0;
 
   const paydaySummary: PaydaySummary = {
     openingBalance,
@@ -1022,19 +1143,29 @@ export async function fetchSyncedFinanceData(
       sheetSavingsTotal > 0
         ? sheetSavingsTotal
         : Math.round((finalAllocationFund * savingsPct) / 100),
+    spendingBankLabel: String(spendingTransferRow?.[3] || config.spendingBankName || "Spending Bank"),
+    savingsBankLabel: String(savingsTransferRow?.[3] || config.salaryBankName || "Savings / RD Bank"),
   };
 
-  // Portfolio Vehicles (_MasterData!BS4:BV6 + cumulative monthly columns V:X = indices 21..23)
+  // Portfolio Vehicles (_MasterData!BS1:BV6, skipping header & Total Investments rows)
+  const vehicleRows = vehiclesGrid
+    .filter((r) => {
+      const label = String(r?.[0] || "").trim();
+      return label && !/^investment vehicle$/i.test(label) && !/^total investments$/i.test(label);
+    })
+    .slice(0, 3);
+
   const vehicles = [0, 1, 2].map((i) => {
-    const row = vehiclesGrid[i] || [];
+    const row = vehicleRows[i] || [];
     const name = String(row[0] || config.investmentVehicles[i]?.name || `Vehicle ${i + 1}`);
+    const addedFromSheet = parseSheetNum(row[1]);
     const openingCorpus = parseSheetNum(row[2]) || config.investmentVehicles[i]?.openingCorpus || 0;
     const totalFromSheet = parseSheetNum(row[3]);
     const cumulativeCols = masterRows.reduce((acc, mr) => acc + parseSheetNum(mr[21 + i]), 0);
     const totalCorpus = totalFromSheet > 0 ? totalFromSheet : openingCorpus + cumulativeCols;
 
     const kw = (config.investmentVehicles[i]?.smsKeyword || name).toLowerCase();
-    const monthlyAdded = transactions
+    const txAdded = transactions
       .filter(
         (t) =>
           t.type === "Debit" &&
@@ -1043,12 +1174,15 @@ export async function fetchSyncedFinanceData(
       )
       .reduce((s, t) => s + t.amount, 0);
 
+    const monthlyAdded = addedFromSheet > 0 ? addedFromSheet : txAdded;
+
     return {
       name,
       openingCorpus,
       monthlyAdded,
       totalCorpus,
-      targetAmount: config.investmentVehicles[i]?.targetAmount || 200000,
+      targetAmount: config.investmentVehicles[i]?.targetAmount ?? 0,
+      targetDate: config.investmentVehicles[i]?.targetDate,
     };
   });
 
@@ -1173,63 +1307,13 @@ export async function syncConfigToExistingSheet(
   config: UserConfig,
   provisioning: ProvisioningState
 ): Promise<void> {
-  const upperName = (config.firstName.trim() || "MY").toUpperCase();
-  const dataUpdates: { range: string; values: (string | number)[][] }[] = [
-    {
-      range: "'Master Dashboard'!A1",
-      values: [[`${upperName}'S FINANCE HUB — WEALTH COMMAND CENTER`]],
-    },
-    {
-      range: "_Template!M2:M4",
-      values: config.creditFacilities.map((f) => [f.enabled ? f.name : `${f.name} (Disabled)`]),
-    },
-    {
-      range: "_Template!O2:O4",
-      values: config.creditFacilities.map((f) => [f.enabled ? Number(f.limit) || 0 : 0]),
-    },
-    {
-      range: "_Template!M18:M23",
-      values: config.recurringBills.slice(0, 6).map((b) => [b.label]),
-    },
-    {
-      range: "_Template!O18:O23",
-      values: config.recurringBills.slice(0, 6).map((b) => [Number(b.amount) || 0]),
-    },
-    {
-      range: "_MasterData!BS4:BS6",
-      values: config.investmentVehicles.map((v) => [v.name]),
-    },
-    {
-      range: "_MasterData!BU4:BU6",
-      values: config.investmentVehicles.map((v) => [Number(v.openingCorpus) || 0]),
-    },
-    {
-      range: "_MasterData!BZ1:CA1",
-      values: [
-        [
-          "PAYDAYFLOW_META_V1",
-          JSON.stringify({
-            config,
-            scriptId: provisioning.scriptId,
-            webAppUrl: provisioning.webAppUrl,
-            provisionedAt: provisioning.provisionedAt,
-          }),
-        ],
-      ],
-    },
-  ];
-
-  await googleFetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
-    accessToken,
-    {
-      method: "POST",
-      body: JSON.stringify({
-        valueInputOption: "USER_ENTERED",
-        data: dataUpdates,
-      }),
-    }
-  );
+  await customizeSpreadsheetWithConfig(accessToken, spreadsheetId, config);
+  await saveMetadataToSheet(accessToken, spreadsheetId, {
+    config,
+    scriptId: provisioning.scriptId,
+    webAppUrl: provisioning.webAppUrl,
+    provisionedAt: provisioning.provisionedAt,
+  });
 }
 
 /**
@@ -1282,9 +1366,8 @@ export async function linkExistingSpreadsheet(
     "_MasterData!BZ1:CA2",
     "'Master Dashboard'!A1",
     `${qActive}!M2:O4`,
-    `${qActive}!M18:O23`,
-    `${qActive}!M32:P36`,
-    "_MasterData!BS4:BU6",
+    `${qActive}!M16:P38`,
+    "_MasterData!BS1:BV6",
     `${qActive}!A2:H80`,
   ];
   const query = ranges.map((r) => `ranges=${encodeURIComponent(r)}`).join("&");
@@ -1339,9 +1422,19 @@ export async function linkExistingSpreadsheet(
       };
     }) as UserConfig["creditFacilities"];
 
-    const billRows = batch.valueRanges?.[3]?.values || [];
+    const allocSection = batch.valueRanges?.[3]?.values || [];
+
+    // Fixed Bills matched dynamically
+    const fixedBillRows = allocSection
+      .filter((r) => {
+        const label = String(r?.[0] || "").trim();
+        const kind = String(r?.[1] || "").trim();
+        return /fixed/i.test(kind) && label && !/^total/i.test(label);
+      })
+      .slice(0, 6);
+
     resolvedConfig.recurringBills = resolvedConfig.recurringBills.map((bill, idx) => {
-      const row = billRows[idx] || [];
+      const row = fixedBillRows[idx] || [];
       const label = String(row[0] || "").trim();
       const amount = parseSheetNum(row[2]);
       return {
@@ -1351,19 +1444,18 @@ export async function linkExistingSpreadsheet(
       };
     });
 
-    // Read 5-bucket percentages from M32:P36 if present
-    const bucketRows = batch.valueRanges?.[4]?.values || [];
-    const bucketKeys: (keyof UserConfig["buckets"])[] = [
-      "house",
-      "investment",
-      "travel",
-      "guiltFree",
-      "savings",
+    // 5-Bucket percentages matched by label
+    const bucketMatchers: [keyof UserConfig["buckets"], RegExp][] = [
+      ["house", /^house\s*expenses?/i],
+      ["investment", /^investment/i],
+      ["travel", /^travel/i],
+      ["guiltFree", /^guilt/i],
+      ["savings", /^savings\s*&?\s*emergency/i],
     ];
     const detectedBuckets = { ...resolvedConfig.buckets };
-    bucketRows.forEach((row, idx) => {
-      const key = bucketKeys[idx];
-      if (!key) return;
+    for (const [key, re] of bucketMatchers) {
+      const row = allocSection.find((r) => re.test(String(r?.[0] || "").trim()));
+      if (!row) continue;
       for (const cell of [row[1], row[2]]) {
         if (cell !== undefined && cell !== null && String(cell).trim() !== "") {
           const pct = Math.round(parseSheetPct(cell));
@@ -1373,7 +1465,7 @@ export async function linkExistingSpreadsheet(
           }
         }
       }
-    });
+    }
     const sum =
       detectedBuckets.house +
       detectedBuckets.investment +
@@ -1384,7 +1476,23 @@ export async function linkExistingSpreadsheet(
       resolvedConfig.buckets = detectedBuckets;
     }
 
-    const invRows = batch.valueRanges?.[5]?.values || [];
+    // Transfer Total bank labels (e.g. Axis / ICICI RD)
+    const transferRows = allocSection.filter((r) =>
+      /^transfer\s*total/i.test(String(r?.[0] || "").trim())
+    );
+    const spendTransfer = transferRows.find((r) => !/rd|sav/i.test(String(r?.[0] || "")));
+    const savTransfer = transferRows.find((r) => /rd|sav/i.test(String(r?.[0] || "")));
+    if (spendTransfer?.[3]) resolvedConfig.spendingBankName = String(spendTransfer[3]).trim();
+    if (savTransfer?.[3]) resolvedConfig.salaryBankName = String(savTransfer[3]).trim();
+
+    // Investment Vehicles from _MasterData!BS1:BV6 (skipping header & total row)
+    const invRows = (batch.valueRanges?.[4]?.values || [])
+      .filter((r) => {
+        const label = String(r?.[0] || "").trim();
+        return label && !/^investment vehicle$/i.test(label) && !/^total investments$/i.test(label);
+      })
+      .slice(0, 3);
+
     resolvedConfig.investmentVehicles = resolvedConfig.investmentVehicles.map((v, idx) => {
       const row = invRows[idx] || [];
       const name = String(row[0] || "").trim();
@@ -1394,11 +1502,12 @@ export async function linkExistingSpreadsheet(
         name: name || v.name,
         smsKeyword: name || v.smsKeyword,
         openingCorpus: seed || 0,
+        targetAmount: 0, // ongoing by default unless user sets a specific target
       };
     }) as UserConfig["investmentVehicles"];
 
-    // Infer Salary Bank & Spending Bank from existing transaction rows in A2:H80
-    const txRows = batch.valueRanges?.[6]?.values || [];
+    // Fallback bank inference from transaction rows if Transfer Total didn't name them
+    const txRows = batch.valueRanges?.[5]?.values || [];
     const cardNames = new Set(
       resolvedConfig.creditFacilities.map((c) => c.name.toLowerCase())
     );
@@ -1412,7 +1521,7 @@ export async function linkExistingSpreadsheet(
       if (!bank) continue;
 
       if (type === "credit" && (cat === "salary" || cat === "balance brought forward")) {
-        resolvedConfig.salaryBankName = bank;
+        if (!savTransfer?.[3]) resolvedConfig.salaryBankName = bank;
       } else if (
         type === "debit" &&
         mode !== "credit card" &&
@@ -1423,16 +1532,18 @@ export async function linkExistingSpreadsheet(
       }
     }
 
-    let topSpendBank = "";
-    let topCount = 0;
-    for (const [b, count] of debitBankCounts.entries()) {
-      if (count > topCount) {
-        topSpendBank = b;
-        topCount = count;
+    if (!spendTransfer?.[3]) {
+      let topSpendBank = "";
+      let topCount = 0;
+      for (const [b, count] of debitBankCounts.entries()) {
+        if (count > topCount) {
+          topSpendBank = b;
+          topCount = count;
+        }
       }
-    }
-    if (topSpendBank) {
-      resolvedConfig.spendingBankName = topSpendBank;
+      if (topSpendBank) {
+        resolvedConfig.spendingBankName = topSpendBank;
+      }
     }
   }
 

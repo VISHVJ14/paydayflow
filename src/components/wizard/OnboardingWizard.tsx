@@ -24,10 +24,13 @@ import {
 import {
   AppsScriptApiDisabledError,
   copyAndCustomizeTemplate,
+  customizeSpreadsheetWithConfig,
+  extractSpreadsheetId,
   linkExistingSpreadsheet,
   provisionAppsScriptWebApp,
   saveMetadataToSheet,
   syncConfigToExistingSheet,
+  TemplateCopyRestrictedError,
 } from "@/lib/googleApi";
 import { generateAppsScript } from "@/lib/appsScriptGenerator";
 import { parseBankSMSPreview } from "@/lib/smsParserPreview";
@@ -53,6 +56,10 @@ const SAMPLE_SMS_LIST = [
   {
     label: "UPI Debit",
     text: "Rs.450.00 debited from HDFC Bank A/c XX4321 on 01-12-26 via UPI/P2M/433120987654/Swiggy. Avl Bal Rs.32,400.00. Not you? Call 18002026161.",
+  },
+  {
+    label: "UPI Credit",
+    text: "Rs.1,200.00 credited to Federal Bank A/c XX1122 on 01-12-26 via UPI/P2A/433120987777/Rahul Refund. Avl Bal Rs.45,000.00.",
   },
   {
     label: "Credit Card",
@@ -96,6 +103,8 @@ export function OnboardingWizard({
   const [copiedWebhook, setCopiedWebhook] = useState(false);
   const [copiedKeyword, setCopiedKeyword] = useState<string | null>(null);
   const [pingStatus, setPingStatus] = useState<"idle" | "testing" | "ok" | "error">("idle");
+  const [templateCopyFallback, setTemplateCopyFallback] = useState<string | null>(null);
+  const [pastedCopiedSheet, setPastedCopiedSheet] = useState("");
 
   // Link Existing Setup state (Step 1)
   const [showLinkExisting, setShowLinkExisting] = useState(false);
@@ -178,6 +187,7 @@ export function OnboardingWizard({
 
     setProvisionError(null);
     setApi403Modal(null);
+    setTemplateCopyFallback(null);
 
     try {
       let spreadsheetId = reuseSpreadsheetId || provisioning?.spreadsheetId;
@@ -222,7 +232,9 @@ export function OnboardingWizard({
       await handleCopyWebhook(deployed.webAppUrl);
     } catch (err) {
       setProvisionStatus("idle");
-      if (err instanceof AppsScriptApiDisabledError) {
+      if (err instanceof TemplateCopyRestrictedError) {
+        setTemplateCopyFallback(err.copyUrl);
+      } else if (err instanceof AppsScriptApiDisabledError) {
         const partialProv: ProvisioningState = {
           spreadsheetId: err.spreadsheetId,
           spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${err.spreadsheetId}/edit`,
@@ -697,9 +709,14 @@ export function OnboardingWizard({
               {/* Interactive Live SMS Tester */}
               <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-xs font-extrabold text-emerald-700 dark:text-emerald-400">
-                    <FlaskConical className="h-4 w-4" />
-                    <span>Live SMS Parser Tester</span>
+                  <div>
+                    <div className="flex items-center gap-1.5 text-xs font-extrabold text-emerald-700 dark:text-emerald-400">
+                      <FlaskConical className="h-4 w-4" />
+                      <span>Live SMS Parser Simulator (Test Only)</span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[var(--pf-muted)]">
+                      No need to paste all your banks here — PaydayFlow automatically parses multi-bank UPI Debits, UPI Credits, Cards & all 13 categories. Paste 1 SMS below just to test.
+                    </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {SAMPLE_SMS_LIST.map((s) => (
@@ -840,6 +857,28 @@ export function OnboardingWizard({
                         placeholder="SMS keyword"
                         className="w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2 py-1 text-[11px] text-[var(--pf-muted)]"
                       />
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <input
+                          type="number"
+                          min={0}
+                          value={v.targetAmount}
+                          onChange={(e) =>
+                            updateVehicle(idx, { targetAmount: Number(e.target.value) || 0 })
+                          }
+                          placeholder="Goal (0=ongoing)"
+                          title="Goal Amount (0 = ongoing)"
+                          className="w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2 py-1 text-[11px] tabular-nums text-[var(--pf-text)]"
+                        />
+                        <input
+                          type="date"
+                          value={v.targetDate || ""}
+                          onChange={(e) =>
+                            updateVehicle(idx, { targetDate: e.target.value || undefined })
+                          }
+                          title="Optional Target End Date"
+                          className="w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-1.5 py-1 text-[10px] text-[var(--pf-muted)]"
+                        />
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -980,6 +1019,69 @@ export function OnboardingWizard({
                   <div className="mt-3 flex items-start gap-2 rounded-xl bg-red-500/10 p-3 text-xs text-red-600 dark:text-red-400">
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                     <span>{provisionError}</span>
+                  </div>
+                )}
+
+                {/* 1-Tap Copy Fallback when Google drive.file scope restricts cross-account template copy */}
+                {templateCopyFallback && (
+                  <div className="mt-3 space-y-3 rounded-2xl border border-amber-400/60 bg-amber-50 p-4 dark:bg-amber-950/30">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                      <div>
+                        <h4 className="text-xs font-extrabold text-amber-950 dark:text-amber-200">
+                          Quick 2-Step Template Copy (Google Privacy Scope)
+                        </h4>
+                        <p className="mt-0.5 text-[11px] text-amber-900/80 dark:text-amber-300/80">
+                          Google&apos;s minimal Drive permission prevents auto-copying another account&apos;s template directly. Tap Step 1 below to make your own copy in Google Sheets, then paste its link in Step 2!
+                        </p>
+                      </div>
+                    </div>
+
+                    <a
+                      href={templateCopyFallback}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-bold text-amber-950 hover:bg-amber-400"
+                    >
+                      <span>1. Make a Copy in Google Sheets</span>
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+
+                    <div className="flex flex-col gap-2 sm:flex-row">
+                      <input
+                        type="text"
+                        value={pastedCopiedSheet}
+                        onChange={(e) => setPastedCopiedSheet(e.target.value)}
+                        placeholder="2. Paste your copied Google Sheet URL here..."
+                        className="flex-1 rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3 py-2 text-xs text-[var(--pf-text)]"
+                      />
+                      <button
+                        type="button"
+                        disabled={!pastedCopiedSheet.trim() || !accessToken}
+                        onClick={async () => {
+                          if (!accessToken) return;
+                          const id = extractSpreadsheetId(pastedCopiedSheet);
+                          if (!id) {
+                            setProvisionError("Please paste a valid copied Google Sheet URL or ID.");
+                            return;
+                          }
+                          setProvisionError(null);
+                          setProvisionStatus("patch");
+                          try {
+                            await customizeSpreadsheetWithConfig(accessToken, id, config);
+                            await runAutomatedProvisioning(id);
+                          } catch (e) {
+                            setProvisionStatus("idle");
+                            setProvisionError(
+                              e instanceof Error ? e.message : "Failed to customize copied Sheet"
+                            );
+                          }
+                        }}
+                        className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
+                      >
+                        Customize & Deploy
+                      </button>
+                    </div>
                   </div>
                 )}
 

@@ -132,7 +132,7 @@ export function PaydayModal({ open, onClose, snapshot, config }: PaydayModalProp
                   {formatCurrency(p.spendingBankTotal, sym)}
                 </p>
                 <p className="truncate text-[10px] text-[var(--pf-muted)]">
-                  {config.spendingBankName}
+                  {p.spendingBankLabel || config.spendingBankName}
                 </p>
               </div>
 
@@ -145,7 +145,7 @@ export function PaydayModal({ open, onClose, snapshot, config }: PaydayModalProp
                   {formatCurrency(p.savingsBankTotal, sym)}
                 </p>
                 <p className="truncate text-[10px] text-emerald-700/80 dark:text-emerald-400/80">
-                  {config.salaryBankName}
+                  {p.savingsBankLabel || config.salaryBankName}
                 </p>
               </div>
             </div>

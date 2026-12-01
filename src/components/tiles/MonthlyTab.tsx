@@ -176,7 +176,7 @@ export function MonthlyTab({
                     className={`h-full rounded-full transition-all duration-500 ${
                       isOver
                         ? "bg-red-500"
-                        : bucket.targetBank === "Savings / RD Bank"
+                        : bucket.isSavingsSide
                         ? "bg-emerald-500"
                         : "bg-emerald-600/80"
                     }`}
@@ -199,7 +199,7 @@ export function MonthlyTab({
               {formatCurrency(snapshot.paydaySummary.spendingBankTotal, sym)}
             </p>
             <p className="mt-0.5 text-[11px] text-[var(--pf-muted)]">
-              Target: {config.spendingBankName || "Spending Bank"}
+              Target: {snapshot.paydaySummary.spendingBankLabel || config.spendingBankName || "Spending Bank"}
             </p>
           </div>
 
@@ -212,7 +212,7 @@ export function MonthlyTab({
               {formatCurrency(snapshot.paydaySummary.savingsBankTotal, sym)}
             </p>
             <p className="mt-0.5 text-[11px] text-emerald-700/75 dark:text-emerald-400/75">
-              Target: {config.salaryBankName || "Savings / RD Bank"}
+              Target: {snapshot.paydaySummary.savingsBankLabel || config.salaryBankName || "Savings / RD Bank"}
             </p>
           </div>
         </div>

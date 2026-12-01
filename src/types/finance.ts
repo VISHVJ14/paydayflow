@@ -72,7 +72,8 @@ export interface InvestmentVehicleConfig {
   name: string;
   openingCorpus: number;
   smsKeyword: string;
-  targetAmount: number;
+  targetAmount: number; // 0 = ongoing (no cap)
+  targetDate?: string; // optional yyyy-MM-dd
 }
 
 export interface BucketSplitConfig {
@@ -154,7 +155,8 @@ export interface BucketStatus {
   key: keyof BucketSplitConfig;
   label: string;
   percentage: number;
-  targetBank: "Spending Bank" | "Savings / RD Bank";
+  targetBank: string;
+  isSavingsSide: boolean;
   allocated: number;
   spent: number;
   remaining: number;
@@ -168,6 +170,8 @@ export interface PaydaySummary {
   finalAllocationFund: number;
   spendingBankTotal: number;
   savingsBankTotal: number;
+  spendingBankLabel?: string;
+  savingsBankLabel?: string;
 }
 
 export interface MonthlySnapshot {
@@ -187,7 +191,8 @@ export interface PortfolioVehicleSummary {
   openingCorpus: number;
   monthlyAdded: number;
   totalCorpus: number;
-  targetAmount: number;
+  targetAmount: number; // 0 = ongoing
+  targetDate?: string;
 }
 
 export interface PortfolioSummary {

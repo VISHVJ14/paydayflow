@@ -1,8 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { motion } from "framer-motion";
-import { Check, Flame, Plus, Sparkles, TrendingUp } from "lucide-react";
+import { AnimatePresence, motion } from "framer-motion";
+import { Calendar, Check, Flame, Infinity as InfinityIcon, Pencil, Plus, Sparkles, TrendingUp, X } from "lucide-react";
 import { formatCurrency } from "@/lib/moneyCoach";
 import { MonthlySnapshot, PortfolioSummary, TransactionType, UserConfig } from "@/types/finance";
 
@@ -19,6 +19,7 @@ interface GoalsTabProps {
     categoryOverride: "RD / SIP / Investments";
     bankOverride?: string;
   }) => Promise<void>;
+  onUpdateVehicleGoal: (idx: number, targetAmount: number, targetDate?: string) => void;
 }
 
 export function GoalsTab({
@@ -28,11 +29,16 @@ export function GoalsTab({
   streakDays,
   dailyChecks,
   onLogSavings,
+  onUpdateVehicleGoal,
 }: GoalsTabProps) {
   const sym = config.currencySymbol || "₹";
   const [quickVehicle, setQuickVehicle] = useState<string | null>(null);
   const [amountStr, setAmountStr] = useState("");
   const [savedToast, setSavedToast] = useState(false);
+
+  const [editingGoalIdx, setEditingGoalIdx] = useState<number | null>(null);
+  const [goalTargetInput, setGoalTargetInput] = useState("");
+  const [goalDateInput, setGoalDateInput] = useState("");
 
   const handleAddSavings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -102,36 +108,69 @@ export function GoalsTab({
 
       {/* 3 Tracked Investment Vehicles */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        {portfolio.vehicles.map((vehicle) => {
-          const pct =
-            vehicle.targetAmount > 0
-              ? Math.min(100, Math.round((vehicle.totalCorpus / vehicle.targetAmount) * 100))
-              : 0;
+        {portfolio.vehicles.map((vehicle, idx) => {
+          const liveTarget = config.investmentVehicles[idx]?.targetAmount ?? vehicle.targetAmount;
+          const liveTargetDate = config.investmentVehicles[idx]?.targetDate ?? vehicle.targetDate;
+          const hasTarget = liveTarget > 0;
+          const pct = hasTarget
+            ? Math.min(100, Math.round((vehicle.totalCorpus / liveTarget) * 100))
+            : 0;
           return (
             <div key={vehicle.name} className="bento-card flex flex-col justify-between p-4">
               <div>
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="truncate text-sm font-bold text-[var(--pf-text)]">
+                <div className="flex items-start justify-between gap-2">
+                  <h3 className="text-sm font-bold leading-snug text-[var(--pf-text)]">
                     {vehicle.name}
                   </h3>
-                  <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
-                    +{formatCurrency(vehicle.monthlyAdded, sym)}/mo
-                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+                      +{formatCurrency(vehicle.monthlyAdded, sym)}/mo
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`Edit goal for ${vehicle.name}`}
+                      onClick={() => {
+                        setEditingGoalIdx(idx);
+                        setGoalTargetInput(String(liveTarget || 0));
+                        setGoalDateInput(liveTargetDate || "");
+                      }}
+                      className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--pf-muted)] hover:bg-[var(--pf-subtle)] hover:text-[var(--pf-text)]"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                  </div>
                 </div>
 
                 <p className="mt-2 text-xl font-extrabold tabular-nums text-[var(--pf-text)]">
                   {formatCurrency(vehicle.totalCorpus, sym)}
                 </p>
                 <p className="mt-0.5 text-[11px] text-[var(--pf-muted)]">
-                  Seed {formatCurrency(vehicle.openingCorpus, sym)} • Goal {formatCurrency(vehicle.targetAmount, sym)}
+                  Seed {formatCurrency(vehicle.openingCorpus, sym)}
+                  {hasTarget
+                    ? ` • Goal ${formatCurrency(liveTarget, sym)} (${pct}%)`
+                    : " • Ongoing (No goal cap)"}
                 </p>
 
-                <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                  <div
-                    className="h-full rounded-full bg-emerald-500 transition-all duration-500"
-                    style={{ width: `${pct}%` }}
-                  />
-                </div>
+                {liveTargetDate && (
+                  <p className="mt-1 inline-flex items-center gap-1 rounded-md bg-[var(--pf-subtle)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--pf-muted)]">
+                    <Calendar className="h-3 w-3" />
+                    <span>Target Date: {liveTargetDate}</span>
+                  </p>
+                )}
+
+                {hasTarget ? (
+                  <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                    <div
+                      className="h-full rounded-full bg-emerald-500 transition-all duration-500"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                ) : (
+                  <div className="mt-3 flex items-center gap-1.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                    <InfinityIcon className="h-3.5 w-3.5" />
+                    <span>Open-ended compounding SIP / Fund</span>
+                  </div>
+                )}
               </div>
 
               <button
@@ -146,6 +185,84 @@ export function GoalsTab({
           );
         })}
       </div>
+
+      {/* Edit Vehicle Goal Modal */}
+      <AnimatePresence>
+        {editingGoalIdx !== null && (
+          <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setEditingGoalIdx(null)}
+              className="fixed inset-0 bg-slate-950/50 backdrop-blur-xs"
+            />
+            <motion.form
+              initial={{ opacity: 0, y: 30 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 30 }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                const amt = Math.max(0, parseFloat(goalTargetInput) || 0);
+                onUpdateVehicleGoal(editingGoalIdx, amt, goalDateInput.trim() || undefined);
+                setEditingGoalIdx(null);
+              }}
+              className="relative z-10 w-full max-w-sm space-y-3 rounded-t-3xl border border-[var(--pf-border)] bg-[var(--pf-surface)] p-5 shadow-2xl sm:rounded-3xl"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-extrabold text-[var(--pf-text)]">
+                  Edit Goal — {portfolio.vehicles[editingGoalIdx]?.name}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setEditingGoalIdx(null)}
+                  className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--pf-subtle)] text-[var(--pf-muted)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div>
+                <label className="text-[11px] font-bold text-[var(--pf-muted)]">
+                  Target Goal Amount ({sym}) — set 0 for Ongoing
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={goalTargetInput}
+                  onChange={(e) => setGoalTargetInput(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-3 py-2 text-sm font-bold tabular-nums text-[var(--pf-text)]"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] font-bold text-[var(--pf-muted)]">
+                  Optional Target End Date
+                </label>
+                <input
+                  type="date"
+                  value={goalDateInput}
+                  onChange={(e) => setGoalDateInput(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-3 py-2 text-xs text-[var(--pf-text)]"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setEditingGoalIdx(null)}
+                  className="rounded-xl border border-[var(--pf-border)] px-3.5 py-2 text-xs font-bold text-[var(--pf-muted)]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-500"
+                >
+                  Save Goal
+                </button>
+              </div>
+            </motion.form>
+          </div>
+        )}
+      </AnimatePresence>
 
       {/* Inline Quick Add Savings Drawer */}
       {(quickVehicle || savedToast) && (

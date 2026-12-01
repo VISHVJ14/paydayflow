@@ -27,6 +27,7 @@ import {
   loadStoredUserBundle,
   OAuthSession,
   requestGoogleAccessToken,
+  saveMetadataToSheet,
   saveStoredUserBundle,
   signOutSessionOnly,
 } from "@/lib/googleApi";
@@ -175,6 +176,36 @@ export default function PaydayFlowApp() {
       });
     }
     setShowWizard(false);
+  };
+
+  const handleUpdateVehicleGoal = (
+    idx: number,
+    targetAmount: number,
+    targetDate?: string
+  ) => {
+    setConfig((prev) => {
+      const nextVehicles = [...prev.investmentVehicles] as UserConfig["investmentVehicles"];
+      if (!nextVehicles[idx]) return prev;
+      nextVehicles[idx] = {
+        ...nextVehicles[idx],
+        targetAmount,
+        targetDate,
+      };
+      const nextConfig: UserConfig = { ...prev, investmentVehicles: nextVehicles };
+      if (session && provisioning) {
+        saveStoredUserBundle(session.userKey, {
+          config: nextConfig,
+          provisioning,
+        });
+        saveMetadataToSheet(session.accessToken, provisioning.spreadsheetId, {
+          config: nextConfig,
+          scriptId: provisioning.scriptId,
+          webAppUrl: provisioning.webAppUrl,
+          provisionedAt: provisioning.provisionedAt,
+        }).catch(() => {});
+      }
+      return nextConfig;
+    });
   };
 
   const handleSignOut = () => {
@@ -391,6 +422,7 @@ export default function PaydayFlowApp() {
             streakDays={sync.streakDays}
             dailyChecks={sync.dailyChecks}
             onLogSavings={sync.logQuickEntry}
+            onUpdateVehicleGoal={handleUpdateVehicleGoal}
           />
         )}
       </main>
