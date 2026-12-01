@@ -1,0 +1,422 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { motion } from "framer-motion";
+import {
+  AlertCircle,
+  Lock,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+} from "lucide-react";
+import { BottomNav, AppTab } from "@/components/BottomNav";
+import { HeaderBar } from "@/components/HeaderBar";
+import { MoneyCoachDrawer } from "@/components/modals/MoneyCoachDrawer";
+import { PaydayModal } from "@/components/modals/PaydayModal";
+import { SettingsModal } from "@/components/modals/SettingsModal";
+import { GoalsTab } from "@/components/tiles/GoalsTab";
+import { MonthlyTab } from "@/components/tiles/MonthlyTab";
+import { TodayTab } from "@/components/tiles/TodayTab";
+import { WeeklyTab } from "@/components/tiles/WeeklyTab";
+import { OnboardingWizard } from "@/components/wizard/OnboardingWizard";
+import { useFinanceSync } from "@/hooks/useFinanceSync";
+import {
+  clearAllLocalState,
+  discoverExistingWorkspace,
+  getCachedSession,
+  loadStoredUserBundle,
+  OAuthSession,
+  requestGoogleAccessToken,
+  saveStoredUserBundle,
+} from "@/lib/googleApi";
+import {
+  DEFAULT_USER_CONFIG,
+  ProvisioningState,
+  UserConfig,
+} from "@/types/finance";
+
+const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || "";
+const THEME_KEY = "paydayflow_theme";
+
+export default function PaydayFlowApp() {
+  const [session, setSession] = useState<OAuthSession | null>(null);
+  const [isDemoMode, setIsDemoMode] = useState(false);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [config, setConfig] = useState<UserConfig>(DEFAULT_USER_CONFIG);
+  const [provisioning, setProvisioning] = useState<ProvisioningState | null>(null);
+  const [showWizard, setShowWizard] = useState(false);
+
+  const [activeTab, setActiveTab] = useState<AppTab>("today");
+  const [paydayOpen, setPaydayOpen] = useState(false);
+  const [coachOpen, setCoachOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [darkMode, setDarkMode] = useState(false);
+
+  // Pull-to-refresh touch tracking for iOS PWA
+  const pullStartY = useRef<number | null>(null);
+  const [pullOffset, setPullOffset] = useState(0);
+
+  // Theme initialization
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const savedTheme = localStorage.getItem(THEME_KEY);
+    const isDark = savedTheme === "dark";
+    setDarkMode(isDark);
+    document.documentElement.classList.toggle("dark", isDark);
+  }, []);
+
+  const toggleDarkMode = () => {
+    setDarkMode((prev) => {
+      const next = !prev;
+      if (typeof window !== "undefined") {
+        localStorage.setItem(THEME_KEY, next ? "dark" : "light");
+        document.documentElement.classList.toggle("dark", next);
+      }
+      return next;
+    });
+  };
+
+  // Restore cached session on load
+  useEffect(() => {
+    const cached = getCachedSession();
+    if (!cached) return;
+    setSession(cached);
+    const bundle = loadStoredUserBundle(cached.userKey);
+    if (bundle) {
+      setConfig(bundle.config);
+      setProvisioning(bundle.provisioning);
+      setShowWizard(false);
+    } else {
+      setShowWizard(true);
+    }
+  }, []);
+
+  const handleTokenExpired = useCallback(async () => {
+    if (!GOOGLE_CLIENT_ID) return;
+    try {
+      const refreshed = await requestGoogleAccessToken(GOOGLE_CLIENT_ID, true);
+      setSession(refreshed);
+    } catch {
+      setSession(null);
+    }
+  }, []);
+
+  const handleGoogleSignIn = async () => {
+    setAuthError(null);
+    if (!GOOGLE_CLIENT_ID) {
+      setAuthError(
+        "Paste your Google OAuth Client ID into NEXT_PUBLIC_GOOGLE_CLIENT_ID inside .env.local and restart dev server."
+      );
+      return;
+    }
+
+    setAuthLoading(true);
+    try {
+      const nextSession = await requestGoogleAccessToken(GOOGLE_CLIENT_ID, false);
+      setSession(nextSession);
+      setIsDemoMode(false);
+
+      // 1. Check scoped localStorage
+      const localBundle = loadStoredUserBundle(nextSession.userKey);
+      if (localBundle) {
+        setConfig(localBundle.config);
+        setProvisioning(localBundle.provisioning);
+        setShowWizard(false);
+        return;
+      }
+
+      // 2. Cross-device auto-restore from user's Google Drive + _MasterData!BZ1:CA2
+      const discovered = await discoverExistingWorkspace(nextSession.accessToken);
+      if (discovered) {
+        saveStoredUserBundle(nextSession.userKey, discovered);
+        setConfig(discovered.config);
+        setProvisioning(discovered.provisioning);
+        setShowWizard(false);
+        return;
+      }
+
+      // 3. New user -> launch 5-step onboarding wizard
+      setConfig({
+        ...DEFAULT_USER_CONFIG,
+        firstName: nextSession.displayName?.split(" ")[0] || "",
+      });
+      setProvisioning(null);
+      setShowWizard(true);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Google Sign-In failed");
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleEnterDemo = () => {
+    setIsDemoMode(true);
+    setAuthError(null);
+    setConfig({ ...DEFAULT_USER_CONFIG, firstName: "Alex" });
+    setProvisioning({
+      spreadsheetId: "demo-sheet-id",
+      spreadsheetUrl: "https://docs.google.com/spreadsheets/",
+      webAppUrl: "https://script.google.com/macros/s/demo-paydayflow/exec",
+      provisionedAt: new Date().toISOString(),
+    });
+    setShowWizard(false);
+  };
+
+  const handleWizardComplete = (nextConfig: UserConfig, nextProv: ProvisioningState) => {
+    setConfig(nextConfig);
+    setProvisioning(nextProv);
+    if (session) {
+      saveStoredUserBundle(session.userKey, {
+        config: nextConfig,
+        provisioning: nextProv,
+      });
+    }
+    setShowWizard(false);
+  };
+
+  const handleSignOut = () => {
+    clearAllLocalState();
+    setSession(null);
+    setIsDemoMode(false);
+    setProvisioning(null);
+    setConfig(DEFAULT_USER_CONFIG);
+    setShowWizard(false);
+  };
+
+  const sync = useFinanceSync({
+    accessToken: session?.accessToken || null,
+    spreadsheetId: provisioning?.spreadsheetId || null,
+    config,
+    isDemoMode,
+    onTokenExpired: handleTokenExpired,
+  });
+
+  // Unauthenticated Welcome Gate
+  if (!session && !isDemoMode) {
+    return (
+      <main className="flex min-h-dvh flex-col items-center justify-center px-4 py-10 safe-top safe-bottom">
+        <motion.div
+          initial={{ opacity: 0, y: 14 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="bento-card w-full max-w-md p-6 sm:p-8"
+        >
+          <div className="flex items-center gap-3">
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-500 to-emerald-700 shadow-md shadow-emerald-600/20">
+              <svg viewBox="0 0 32 32" className="h-7 w-7" aria-hidden="true">
+                <path
+                  d="M6 20c3.5-5.5 7-8 10.5-8 2.8 0 4.8 1.6 6.8 1.6 2 0 3.7-1.4 5.2-4"
+                  fill="none"
+                  stroke="#FFFFFF"
+                  strokeWidth="3"
+                  strokeLinecap="round"
+                />
+                <circle cx="26.5" cy="9.5" r="2.2" fill="#FDE68A" />
+              </svg>
+            </div>
+            <div>
+              <h1 className="text-2xl font-extrabold tracking-tight text-[var(--pf-text)]">
+                PaydayFlow
+              </h1>
+              <p className="text-xs font-medium text-[var(--pf-muted)]">
+                Private Wealth & Payday Command Center
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-6 space-y-2.5">
+            <div className="flex items-start gap-2.5 rounded-2xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] p-3">
+              <Lock className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+              <p className="text-xs leading-relaxed text-[var(--pf-text)]">
+                <strong>Zero shared database.</strong> Your transactions, cards, and balances live 100% inside your own Google Drive & Google Sheet.
+              </p>
+            </div>
+            <div className="flex items-start gap-2.5 rounded-2xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] p-3">
+              <Smartphone className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+              <p className="text-xs leading-relaxed text-[var(--pf-text)]">
+                <strong>2-tap iPhone automation.</strong> Auto-deploy your personal Apps Script webhook and connect Apple Shortcuts in seconds.
+              </p>
+            </div>
+          </div>
+
+          {!GOOGLE_CLIENT_ID && (
+            <div className="mt-4 flex items-start gap-2 rounded-2xl border border-amber-400/50 bg-amber-50 p-3 text-xs text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              <span>
+                <code>NEXT_PUBLIC_GOOGLE_CLIENT_ID</code> is currently blank in{" "}
+                <code>.env.local</code>. Paste your Google Client ID to enable live Google Sign-In, or preview the Interactive Demo below.
+              </span>
+            </div>
+          )}
+
+          {authError && (
+            <div className="mt-4 rounded-2xl bg-red-500/10 p-3 text-xs font-semibold text-red-600 dark:text-red-400">
+              {authError}
+            </div>
+          )}
+
+          <div className="mt-6 space-y-2.5">
+            <motion.button
+              whileTap={{ scale: 0.98 }}
+              type="button"
+              disabled={authLoading}
+              onClick={handleGoogleSignIn}
+              className="flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-4 py-3 text-sm font-bold text-white shadow-md shadow-emerald-600/20 transition hover:bg-emerald-500 disabled:opacity-60"
+            >
+              <ShieldCheck className="h-4 w-4" />
+              <span>{authLoading ? "Connecting Google..." : "Continue with Google"}</span>
+            </motion.button>
+
+            <button
+              type="button"
+              onClick={handleEnterDemo}
+              className="flex w-full items-center justify-center gap-2 rounded-2xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-4 py-2.5 text-xs font-bold text-[var(--pf-text)] transition hover:border-emerald-500/40"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-emerald-500" />
+              <span>Explore Interactive UI Demo</span>
+            </button>
+          </div>
+        </motion.div>
+      </main>
+    );
+  }
+
+  // 5-Step Onboarding Wizard
+  if (showWizard || !provisioning) {
+    return (
+      <main className="min-h-dvh pb-10 safe-top safe-bottom">
+        <OnboardingWizard
+          initialConfig={config}
+          initialProvisioning={provisioning}
+          accessToken={session?.accessToken || null}
+          isDemoMode={isDemoMode}
+          onComplete={handleWizardComplete}
+          onCancel={provisioning ? () => setShowWizard(false) : undefined}
+        />
+      </main>
+    );
+  }
+
+  // Main Bento Tile Dashboard
+  return (
+    <div
+      className="min-h-dvh pb-24"
+      onTouchStart={(e) => {
+        if (window.scrollY === 0) {
+          pullStartY.current = e.touches[0].clientY;
+        }
+      }}
+      onTouchMove={(e) => {
+        if (pullStartY.current === null) return;
+        const dy = e.touches[0].clientY - pullStartY.current;
+        if (dy > 0 && dy < 90) {
+          setPullOffset(dy);
+        }
+      }}
+      onTouchEnd={() => {
+        if (pullOffset > 55) {
+          sync.syncNow();
+        }
+        pullStartY.current = null;
+        setPullOffset(0);
+      }}
+    >
+      <HeaderBar
+        isSyncing={sync.isSyncing}
+        lastSyncedAt={sync.lastSyncedAt}
+        isDemoMode={isDemoMode}
+        syncError={sync.syncError}
+        onRefresh={() => sync.syncNow()}
+        onOpenCoach={() => setCoachOpen(true)}
+        onOpenPayday={() => setPaydayOpen(true)}
+      />
+
+      {pullOffset > 10 && (
+        <div
+          className="flex items-center justify-center text-[11px] font-semibold text-emerald-600 transition-all"
+          style={{ height: Math.min(36, pullOffset * 0.5) }}
+        >
+          {pullOffset > 55 ? "Release to sync with Google Sheet" : "Pull down to sync..."}
+        </div>
+      )}
+
+      <main className="mx-auto max-w-4xl px-4 pt-4">
+        {activeTab === "today" && (
+          <TodayTab
+            snapshot={sync.snapshot}
+            config={config}
+            streakDays={sync.streakDays}
+            dailyChecks={sync.dailyChecks}
+            onLogEntry={sync.logQuickEntry}
+            onRecordBudgetCheck={sync.recordDailyBudgetCheck}
+          />
+        )}
+
+        {activeTab === "weekly" && (
+          <WeeklyTab
+            snapshot={sync.snapshot}
+            config={config}
+            onUpdateCategory={sync.updateTransactionCategory}
+          />
+        )}
+
+        {activeTab === "monthly" && (
+          <MonthlyTab
+            snapshot={sync.snapshot}
+            config={config}
+            periodMode={sync.periodMode}
+            onSwitchMonth={sync.switchMonthTab}
+            onChangePeriodMode={sync.changePeriodMode}
+          />
+        )}
+
+        {activeTab === "goals" && (
+          <GoalsTab
+            portfolio={sync.portfolio}
+            snapshot={sync.snapshot}
+            config={config}
+            streakDays={sync.streakDays}
+            dailyChecks={sync.dailyChecks}
+            onLogSavings={sync.logQuickEntry}
+          />
+        )}
+      </main>
+
+      <BottomNav
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      <PaydayModal
+        open={paydayOpen}
+        onClose={() => setPaydayOpen(false)}
+        snapshot={sync.snapshot}
+        config={config}
+      />
+
+      <MoneyCoachDrawer
+        open={coachOpen}
+        onClose={() => setCoachOpen(false)}
+        snapshot={sync.snapshot}
+        portfolio={sync.portfolio}
+        config={config}
+        streakDays={sync.streakDays}
+        periodMode={sync.periodMode}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        darkMode={darkMode}
+        onToggleDarkMode={toggleDarkMode}
+        config={config}
+        provisioning={provisioning}
+        isDemoMode={isDemoMode}
+        onRerunWizard={() => setShowWizard(true)}
+        onSignOut={handleSignOut}
+      />
+    </div>
+  );
+}

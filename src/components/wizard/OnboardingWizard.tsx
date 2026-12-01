@@ -1,0 +1,1162 @@
+"use client";
+
+import { useState } from "react";
+import { motion, AnimatePresence } from "framer-motion";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  ClipboardCopy,
+  CloudCog,
+  CreditCard,
+  ExternalLink,
+  FlaskConical,
+  Loader2,
+  Rocket,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  Wifi,
+} from "lucide-react";
+import {
+  AppsScriptApiDisabledError,
+  copyAndCustomizeTemplate,
+  provisionAppsScriptWebApp,
+  saveMetadataToSheet,
+} from "@/lib/googleApi";
+import { generateAppsScript } from "@/lib/appsScriptGenerator";
+import { parseBankSMSPreview } from "@/lib/smsParserPreview";
+import { ProvisioningState, UserConfig } from "@/types/finance";
+
+interface OnboardingWizardProps {
+  initialConfig: UserConfig;
+  initialProvisioning: ProvisioningState | null;
+  accessToken: string | null;
+  isDemoMode: boolean;
+  onComplete: (config: UserConfig, provisioning: ProvisioningState) => void;
+  onCancel?: () => void;
+}
+
+const SHORTCUT_MANUAL =
+  process.env.NEXT_PUBLIC_SHORTCUT_MANUAL_URL ||
+  "https://www.icloud.com/shortcuts/6f8209d8c0ab44e1933bb6e035636061";
+const SHORTCUT_SMS =
+  process.env.NEXT_PUBLIC_SHORTCUT_SMS_URL ||
+  "https://www.icloud.com/shortcuts/817b1a132efd495589984b9ecda92c93";
+
+const SAMPLE_SMS_LIST = [
+  {
+    label: "UPI Debit",
+    text: "Rs.450.00 debited from HDFC Bank A/c XX4321 on 01-12-26 via UPI/P2M/433120987654/Swiggy. Avl Bal Rs.32,400.00. Not you? Call 18002026161.",
+  },
+  {
+    label: "Credit Card",
+    text: "INR 1,280.00 spent on HDFC Credit Card XX8899 at Zepto on 01-12-26. To dispute call 1800123456. Avl Lmt INR 85,720.",
+  },
+  {
+    label: "Salary Credit",
+    text: "Federal Bank A/c XX1122 credited with INR 1,15,000.00 on 25-11-26 Info: NEFT SALARY NOV. Avl Bal INR 1,33,450.00.",
+  },
+];
+
+type ProvisionStepKey = "copy" | "patch" | "compile" | "deploy" | "done";
+
+export function OnboardingWizard({
+  initialConfig,
+  initialProvisioning,
+  accessToken,
+  isDemoMode,
+  onComplete,
+  onCancel,
+}: OnboardingWizardProps) {
+  const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
+  const [config, setConfig] = useState<UserConfig>(initialConfig);
+  const [provisioning, setProvisioning] = useState<ProvisioningState | null>(initialProvisioning);
+
+  // Step 3 Live SMS Tester state
+  const [sampleSms, setSampleSms] = useState(SAMPLE_SMS_LIST[0].text);
+  const parsedPreview = parseBankSMSPreview(sampleSms, config);
+
+  // Step 5 Provisioning & Shortcuts state
+  const [provisionStatus, setProvisionStatus] = useState<ProvisionStepKey | "idle">("idle");
+  const [provisionError, setProvisionError] = useState<string | null>(null);
+  const [api403Modal, setApi403Modal] = useState<{
+    spreadsheetId: string;
+    scriptId?: string;
+    codeGs: string;
+  } | null>(null);
+  const [manualMode, setManualMode] = useState(false);
+  const [manualExecUrl, setManualExecUrl] = useState(initialProvisioning?.webAppUrl || "");
+  const [copiedCodeGs, setCopiedCodeGs] = useState(false);
+  const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [copiedKeyword, setCopiedKeyword] = useState<string | null>(null);
+  const [pingStatus, setPingStatus] = useState<"idle" | "testing" | "ok" | "error">("idle");
+
+  const bucketTotal =
+    config.buckets.house +
+    config.buckets.investment +
+    config.buckets.travel +
+    config.buckets.guiltFree +
+    config.buckets.savings;
+
+  const bnplEnabled = config.creditFacilities.some((f) => f.enabled && f.isBnpl);
+  const automationKeywords = bnplEnabled
+    ? ["debited", "credited", "spent", "availing"]
+    : ["debited", "credited", "spent"];
+
+  const handleCopyKeyword = async (kw: string) => {
+    await navigator.clipboard.writeText(kw);
+    setCopiedKeyword(kw);
+    setTimeout(() => setCopiedKeyword(null), 1400);
+  };
+
+  const handleCopyWebhook = async (url?: string) => {
+    const target = url || provisioning?.webAppUrl;
+    if (!target) return;
+    try {
+      await navigator.clipboard.writeText(target);
+      setCopiedWebhook(true);
+      setTimeout(() => setCopiedWebhook(false), 2000);
+    } catch {
+      // clipboard permission may require explicit tap
+    }
+  };
+
+  const runAutomatedProvisioning = async (reuseSpreadsheetId?: string, reuseScriptId?: string) => {
+    if (isDemoMode || !accessToken) {
+      const demoProv: ProvisioningState = {
+        spreadsheetId: "demo-sheet-id",
+        spreadsheetUrl: "https://docs.google.com/spreadsheets/",
+        webAppUrl: "https://script.google.com/macros/s/demo-paydayflow/exec",
+        provisionedAt: new Date().toISOString(),
+      };
+      setProvisioning(demoProv);
+      setProvisionStatus("done");
+      await handleCopyWebhook(demoProv.webAppUrl);
+      return;
+    }
+
+    setProvisionError(null);
+    setApi403Modal(null);
+
+    try {
+      let spreadsheetId = reuseSpreadsheetId || provisioning?.spreadsheetId;
+      let spreadsheetUrl =
+        provisioning?.spreadsheetUrl ||
+        (spreadsheetId ? `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit` : "");
+
+      if (!spreadsheetId) {
+        setProvisionStatus("copy");
+        const copied = await copyAndCustomizeTemplate(accessToken, config);
+        spreadsheetId = copied.spreadsheetId;
+        spreadsheetUrl = copied.spreadsheetUrl;
+        setProvisionStatus("patch");
+      }
+
+      setProvisionStatus("compile");
+      const deployed = await provisionAppsScriptWebApp(
+        accessToken,
+        spreadsheetId,
+        config,
+        reuseScriptId || provisioning?.scriptId
+      );
+
+      setProvisionStatus("deploy");
+      const nextProv: ProvisioningState = {
+        spreadsheetId,
+        spreadsheetUrl,
+        scriptId: deployed.scriptId,
+        webAppUrl: deployed.webAppUrl,
+        provisionedAt: new Date().toISOString(),
+      };
+
+      await saveMetadataToSheet(accessToken, spreadsheetId, {
+        config,
+        scriptId: deployed.scriptId,
+        webAppUrl: deployed.webAppUrl,
+        provisionedAt: nextProv.provisionedAt,
+      });
+
+      setProvisioning(nextProv);
+      setProvisionStatus("done");
+      await handleCopyWebhook(deployed.webAppUrl);
+    } catch (err) {
+      setProvisionStatus("idle");
+      if (err instanceof AppsScriptApiDisabledError) {
+        const partialProv: ProvisioningState = {
+          spreadsheetId: err.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${err.spreadsheetId}/edit`,
+          scriptId: err.scriptId,
+          provisionedAt: new Date().toISOString(),
+        };
+        setProvisioning(partialProv);
+        setApi403Modal({
+          spreadsheetId: err.spreadsheetId,
+          scriptId: err.scriptId,
+          codeGs: err.codeGs,
+        });
+      } else {
+        setProvisionError(err instanceof Error ? err.message : "Provisioning failed");
+      }
+    }
+  };
+
+  const handleSaveManualFallback = async () => {
+    const trimmed = manualExecUrl.trim();
+    if (!trimmed.startsWith("https://script.google.com/")) {
+      setProvisionError("Please paste a valid https://script.google.com/.../exec URL");
+      return;
+    }
+
+    const baseProv: ProvisioningState = {
+      spreadsheetId: provisioning?.spreadsheetId || api403Modal?.spreadsheetId || "",
+      spreadsheetUrl:
+        provisioning?.spreadsheetUrl ||
+        `https://docs.google.com/spreadsheets/d/${api403Modal?.spreadsheetId}/edit`,
+      scriptId: provisioning?.scriptId || api403Modal?.scriptId,
+      webAppUrl: trimmed,
+      manualFallback: true,
+      provisionedAt: new Date().toISOString(),
+    };
+
+    if (accessToken && baseProv.spreadsheetId) {
+      await saveMetadataToSheet(accessToken, baseProv.spreadsheetId, {
+        config,
+        scriptId: baseProv.scriptId,
+        webAppUrl: trimmed,
+        provisionedAt: baseProv.provisionedAt,
+      }).catch(() => {});
+    }
+
+    setProvisioning(baseProv);
+    setApi403Modal(null);
+    setManualMode(false);
+    setProvisionStatus("done");
+    await handleCopyWebhook(trimmed);
+  };
+
+  const handleTestConnection = async () => {
+    const url = provisioning?.webAppUrl;
+    if (!url) return;
+    if (isDemoMode) {
+      setPingStatus("ok");
+      return;
+    }
+    setPingStatus("testing");
+    try {
+      const resp = await fetch(url, { method: "GET" });
+      if (resp.ok) {
+        const data = (await resp.json()) as { status?: string };
+        if (data.status === "active") {
+          setPingStatus("ok");
+          return;
+        }
+      }
+      setPingStatus("error");
+    } catch {
+      // Apps Script redirects sometimes block CORS in strict browsers even when live; try no-cors probe
+      try {
+        await fetch(url, { method: "GET", mode: "no-cors" });
+        setPingStatus("ok");
+      } catch {
+        setPingStatus("error");
+      }
+    }
+  };
+
+  const updateFacility = (idx: number, patch: Partial<UserConfig["creditFacilities"][0]>) => {
+    setConfig((prev) => {
+      const next = [...prev.creditFacilities] as UserConfig["creditFacilities"];
+      next[idx] = { ...next[idx], ...patch };
+      return { ...prev, creditFacilities: next };
+    });
+  };
+
+  const updateBill = (idx: number, patch: Partial<UserConfig["recurringBills"][0]>) => {
+    setConfig((prev) => {
+      const next = [...prev.recurringBills];
+      next[idx] = { ...next[idx], ...patch };
+      return { ...prev, recurringBills: next };
+    });
+  };
+
+  const updateVehicle = (idx: number, patch: Partial<UserConfig["investmentVehicles"][0]>) => {
+    setConfig((prev) => {
+      const next = [...prev.investmentVehicles] as UserConfig["investmentVehicles"];
+      next[idx] = { ...next[idx], ...patch };
+      return { ...prev, investmentVehicles: next };
+    });
+  };
+
+  return (
+    <div className="mx-auto max-w-2xl px-4 py-6 sm:py-10">
+      {/* Header & Progress */}
+      <div className="mb-5 flex items-center justify-between">
+        <div>
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 px-3 py-1 text-xs font-bold text-emerald-700 dark:text-emerald-400">
+            <Sparkles className="h-3.5 w-3.5" />
+            Step {step} of 5
+          </span>
+          <h1 className="mt-2 text-xl font-extrabold tracking-tight text-[var(--pf-text)] sm:text-2xl">
+            {step === 1 && "Profile & Primary Banks"}
+            {step === 2 && "Credit Cards & BNPL"}
+            {step === 3 && "Payday Rollover & Live SMS Tester"}
+            {step === 4 && "Bills, 5-Bucket Split & Opening Corpus"}
+            {step === 5 && "1-Click Cloud Setup & Apple Shortcuts"}
+          </h1>
+        </div>
+
+        {onCancel && (
+          <button
+            type="button"
+            onClick={onCancel}
+            className="rounded-xl border border-[var(--pf-border)] px-3 py-1.5 text-xs font-semibold text-[var(--pf-muted)] hover:text-[var(--pf-text)]"
+          >
+            Back to App
+          </button>
+        )}
+      </div>
+
+      {/* Stepper Bar */}
+      <div className="mb-6 grid grid-cols-5 gap-1.5">
+        {[1, 2, 3, 4, 5].map((s) => (
+          <div
+            key={s}
+            className={`h-1.5 rounded-full transition-all ${
+              s <= step ? "bg-emerald-500" : "bg-slate-200 dark:bg-slate-800"
+            }`}
+          />
+        ))}
+      </div>
+
+      <AnimatePresence mode="wait">
+        <motion.div
+          key={step}
+          initial={{ opacity: 0, x: 14 }}
+          animate={{ opacity: 1, x: 0 }}
+          exit={{ opacity: 0, x: -14 }}
+          transition={{ duration: 0.18 }}
+          className="bento-card p-5 sm:p-6"
+        >
+          {/* STEP 1: Profile & Banks */}
+          {step === 1 && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-1">
+                  <label className="text-xs font-bold text-[var(--pf-text)]">First Name</label>
+                  <input
+                    type="text"
+                    value={config.firstName}
+                    onChange={(e) => setConfig({ ...config, firstName: e.target.value })}
+                    placeholder="e.g. Vishnu"
+                    className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-3 py-2 text-sm text-[var(--pf-text)] focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-[var(--pf-text)]">Timezone</label>
+                  <input
+                    type="text"
+                    value={config.timezone}
+                    onChange={(e) => setConfig({ ...config, timezone: e.target.value })}
+                    className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-3 py-2 text-sm text-[var(--pf-text)] focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-[var(--pf-text)]">Currency</label>
+                  <input
+                    type="text"
+                    value={config.currencySymbol}
+                    onChange={(e) => setConfig({ ...config, currencySymbol: e.target.value })}
+                    className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-3 py-2 text-sm text-[var(--pf-text)] focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 rounded-2xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] p-4 sm:grid-cols-2">
+                <div>
+                  <label className="text-xs font-bold text-[var(--pf-text)]">
+                    Salary / Savings Bank Name
+                  </label>
+                  <input
+                    type="text"
+                    value={config.salaryBankName}
+                    onChange={(e) => setConfig({ ...config, salaryBankName: e.target.value })}
+                    placeholder="e.g. Federal Bank"
+                    className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3 py-2 text-sm text-[var(--pf-text)]"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-[var(--pf-text)]">
+                    Salary Account Last 4 Digits
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={4}
+                    value={config.salaryBankLast4}
+                    onChange={(e) => setConfig({ ...config, salaryBankLast4: e.target.value })}
+                    placeholder="e.g. 1122"
+                    className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3 py-2 text-sm tabular-nums text-[var(--pf-text)]"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-[var(--pf-text)]">
+                    Spending Bank Name
+                  </label>
+                  <input
+                    type="text"
+                    value={config.spendingBankName}
+                    onChange={(e) => setConfig({ ...config, spendingBankName: e.target.value })}
+                    placeholder="e.g. HDFC Bank"
+                    className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3 py-2 text-sm text-[var(--pf-text)]"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-[var(--pf-text)]">
+                    Spending Account Last 4 Digits
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={4}
+                    value={config.spendingBankLast4}
+                    onChange={(e) => setConfig({ ...config, spendingBankLast4: e.target.value })}
+                    placeholder="e.g. 4321"
+                    className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3 py-2 text-sm tabular-nums text-[var(--pf-text)]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-[var(--pf-text)]">
+                  Optional: Own Mobile Last 5 Digits (Auto-skip self-transfer credit SMS)
+                </label>
+                <input
+                  type="text"
+                  maxLength={5}
+                  value={config.selfMobileLast5}
+                  onChange={(e) => setConfig({ ...config, selfMobileLast5: e.target.value })}
+                  placeholder="e.g. 98765 (optional)"
+                  className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-3 py-2 text-sm tabular-nums text-[var(--pf-text)]"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* STEP 2: Credit Cards & BNPL (up to 3) */}
+          {step === 2 && (
+            <div className="space-y-3">
+              <p className="text-xs text-[var(--pf-muted)]">
+                Configure up to 3 Credit Cards or BNPL lines. Toggle off any unused slots.
+              </p>
+
+              {config.creditFacilities.map((fac, idx) => (
+                <div
+                  key={fac.id}
+                  className={`rounded-2xl border p-4 transition ${
+                    fac.enabled
+                      ? "border-[var(--pf-border)] bg-[var(--pf-subtle)]"
+                      : "border-dashed border-[var(--pf-border)] opacity-60"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <CreditCard className="h-4 w-4 text-emerald-600" />
+                      <span className="text-xs font-extrabold text-[var(--pf-text)]">
+                        Slot {idx + 1}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      <label className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--pf-muted)]">
+                        <input
+                          type="checkbox"
+                          checked={fac.isBnpl}
+                          onChange={(e) => updateFacility(idx, { isBnpl: e.target.checked })}
+                          className="rounded accent-amber-500"
+                        />
+                        BNPL / Credit Line
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => updateFacility(idx, { enabled: !fac.enabled })}
+                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                          fac.enabled
+                            ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                            : "bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
+                        }`}
+                      >
+                        {fac.enabled ? "Enabled" : "Disabled"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {fac.enabled && (
+                    <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                      <div className="col-span-2 sm:col-span-1">
+                        <label className="text-[10px] font-bold text-[var(--pf-muted)]">Name</label>
+                        <input
+                          type="text"
+                          value={fac.name}
+                          onChange={(e) => updateFacility(idx, { name: e.target.value })}
+                          className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1.5 text-xs text-[var(--pf-text)]"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-bold text-[var(--pf-muted)]">Last 4</label>
+                        <input
+                          type="text"
+                          maxLength={4}
+                          value={fac.last4}
+                          onChange={(e) => updateFacility(idx, { last4: e.target.value })}
+                          placeholder="8899"
+                          className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1.5 text-xs tabular-nums text-[var(--pf-text)]"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-bold text-[var(--pf-muted)]">
+                          SMS Keyword
+                        </label>
+                        <input
+                          type="text"
+                          value={fac.smsKeyword}
+                          onChange={(e) => updateFacility(idx, { smsKeyword: e.target.value })}
+                          className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1.5 text-xs text-[var(--pf-text)]"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-bold text-[var(--pf-muted)]">
+                          Limit ({config.currencySymbol})
+                        </label>
+                        <input
+                          type="number"
+                          value={fac.limit}
+                          onChange={(e) =>
+                            updateFacility(idx, { limit: Number(e.target.value) || 0 })
+                          }
+                          className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1.5 text-xs tabular-nums text-[var(--pf-text)]"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* STEP 3: Payday Rollover & Live SMS Tester */}
+          {step === 3 && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="text-xs font-bold text-[var(--pf-text)]">
+                    Salary Rollover Trigger Day (1–31)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={31}
+                    value={config.rolloverDay}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        rolloverDay: Math.min(31, Math.max(1, Number(e.target.value) || 25)),
+                      })
+                    }
+                    className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-3 py-2 text-sm font-bold tabular-nums text-[var(--pf-text)]"
+                  />
+                  <p className="mt-1 text-[11px] text-[var(--pf-muted)]">
+                    Salary received on/after day {config.rolloverDay} opens next month&apos;s tab automatically.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-[var(--pf-text)]">
+                    Unique Salary SMS Keyword
+                  </label>
+                  <input
+                    type="text"
+                    value={config.salarySmsKeyword}
+                    onChange={(e) => setConfig({ ...config, salarySmsKeyword: e.target.value })}
+                    placeholder="e.g. SALARY or ACME CORP"
+                    className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-3 py-2 text-sm text-[var(--pf-text)]"
+                  />
+                </div>
+              </div>
+
+              {/* Interactive Live SMS Tester */}
+              <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-extrabold text-emerald-700 dark:text-emerald-400">
+                    <FlaskConical className="h-4 w-4" />
+                    <span>Live SMS Parser Tester</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {SAMPLE_SMS_LIST.map((s) => (
+                      <button
+                        key={s.label}
+                        type="button"
+                        onClick={() => setSampleSms(s.text)}
+                        className="rounded-full border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-0.5 text-[10px] font-bold text-[var(--pf-text)] hover:border-emerald-500"
+                      >
+                        {s.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <textarea
+                  rows={3}
+                  value={sampleSms}
+                  onChange={(e) => setSampleSms(e.target.value)}
+                  placeholder="Paste any real bank or credit card SMS here to verify extraction..."
+                  className="mt-2.5 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] p-3 text-xs text-[var(--pf-text)] focus:border-emerald-500 focus:outline-none"
+                />
+
+                {parsedPreview.skipped ? (
+                  <div className="mt-2.5 rounded-xl bg-amber-100 px-3 py-2 text-xs font-semibold text-amber-900 dark:bg-amber-500/20 dark:text-amber-300">
+                    Skipped: {parsedPreview.skipReason}
+                  </div>
+                ) : (
+                  <div className="mt-2.5 grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+                    <div className="rounded-xl bg-[var(--pf-surface)] p-2">
+                      <span className="text-[10px] text-[var(--pf-muted)]">Bank</span>
+                      <p className="truncate font-bold">{parsedPreview.bank}</p>
+                    </div>
+                    <div className="rounded-xl bg-[var(--pf-surface)] p-2">
+                      <span className="text-[10px] text-[var(--pf-muted)]">Type & Mode</span>
+                      <p className="truncate font-bold">
+                        {parsedPreview.type} • {parsedPreview.mode}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-[var(--pf-surface)] p-2">
+                      <span className="text-[10px] text-[var(--pf-muted)]">Amount</span>
+                      <p className="font-extrabold tabular-nums text-emerald-600">
+                        {config.currencySymbol}
+                        {parsedPreview.amount.toLocaleString("en-IN")}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-[var(--pf-surface)] p-2">
+                      <span className="text-[10px] text-[var(--pf-muted)]">Merchant</span>
+                      <p className="truncate font-bold">{parsedPreview.merchant}</p>
+                    </div>
+                    <div className="col-span-2 rounded-xl bg-[var(--pf-surface)] p-2">
+                      <span className="text-[10px] text-[var(--pf-muted)]">Category</span>
+                      <p className="truncate font-bold text-emerald-600 dark:text-emerald-400">
+                        {parsedPreview.category}
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* STEP 4: Recurring Bills, 5-Bucket Split & Opening Corpus */}
+          {step === 4 && (
+            <div className="space-y-5">
+              {/* 6 Recurring Bills */}
+              <div>
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[var(--pf-muted)]">
+                  6 Recurring Bills (M18:O23)
+                </h3>
+                <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {config.recurringBills.map((bill, idx) => (
+                    <div
+                      key={bill.id}
+                      className="rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] p-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <input
+                          type="text"
+                          value={bill.label}
+                          onChange={(e) => updateBill(idx, { label: e.target.value })}
+                          className="w-1/2 bg-transparent text-xs font-bold text-[var(--pf-text)] focus:outline-none"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          value={bill.amount}
+                          onChange={(e) =>
+                            updateBill(idx, { amount: Number(e.target.value) || 0 })
+                          }
+                          placeholder="0"
+                          className="w-24 rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2 py-1 text-right text-xs font-bold tabular-nums text-[var(--pf-text)]"
+                        />
+                      </div>
+                      <input
+                        type="text"
+                        value={bill.smsKeyword}
+                        onChange={(e) => updateBill(idx, { smsKeyword: e.target.value })}
+                        placeholder="SMS keyword (optional)"
+                        className="mt-1.5 w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2 py-1 text-[11px] text-[var(--pf-muted)]"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* 3 Investment Vehicles & Opening Corpus */}
+              <div>
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[var(--pf-muted)]">
+                  3 Investment Vehicles & Opening Corpus Seed (_MasterData!BS4:BV6)
+                </h3>
+                <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  {config.investmentVehicles.map((v, idx) => (
+                    <div
+                      key={v.id}
+                      className="space-y-1.5 rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] p-3"
+                    >
+                      <input
+                        type="text"
+                        value={v.name}
+                        onChange={(e) => updateVehicle(idx, { name: e.target.value })}
+                        className="w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2 py-1 text-xs font-bold text-[var(--pf-text)]"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        value={v.openingCorpus}
+                        onChange={(e) =>
+                          updateVehicle(idx, { openingCorpus: Number(e.target.value) || 0 })
+                        }
+                        placeholder="Opening Seed"
+                        className="w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2 py-1 text-xs font-semibold tabular-nums text-[var(--pf-text)]"
+                      />
+                      <input
+                        type="text"
+                        value={v.smsKeyword}
+                        onChange={(e) => updateVehicle(idx, { smsKeyword: e.target.value })}
+                        placeholder="SMS keyword"
+                        className="w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2 py-1 text-[11px] text-[var(--pf-muted)]"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* 5-Bucket Split */}
+              <div>
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-[var(--pf-muted)]">
+                    5-Bucket Payday Split (%)
+                  </h3>
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-xs font-extrabold tabular-nums ${
+                      bucketTotal === 100
+                        ? "bg-emerald-500/15 text-emerald-600"
+                        : "bg-red-500/15 text-red-500"
+                    }`}
+                  >
+                    Total: {bucketTotal}% {bucketTotal === 100 ? "✓" : "(Must = 100%)"}
+                  </span>
+                </div>
+
+                <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-5">
+                  {(
+                    [
+                      ["house", "House"],
+                      ["investment", "Invest"],
+                      ["travel", "Travel"],
+                      ["guiltFree", "Guilt-Free"],
+                      ["savings", "Emergency"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <div
+                      key={key}
+                      className="rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] p-2.5"
+                    >
+                      <label className="text-[10px] font-bold text-[var(--pf-muted)]">{label}</label>
+                      <div className="mt-1 flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          value={config.buckets[key]}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              buckets: { ...config.buckets, [key]: Number(e.target.value) || 0 },
+                            })
+                          }
+                          className="w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2 py-1 text-sm font-extrabold tabular-nums text-[var(--pf-text)]"
+                        />
+                        <span className="text-xs font-bold text-[var(--pf-muted)]">%</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 5: Automated 1-Click Cloud Setup & Apple Shortcuts Install */}
+          {step === 5 && (
+            <div className="space-y-5">
+              {/* 5A: Automated Google Provisioning */}
+              <div className="rounded-2xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <CloudCog className="h-5 w-5 text-emerald-600" />
+                    <div>
+                      <h3 className="text-sm font-extrabold text-[var(--pf-text)]">
+                        Step 5A: Private Google Cloud Setup
+                      </h3>
+                      <p className="text-[11px] text-[var(--pf-muted)]">
+                        Copies Starter Template, patches your Sheet, and deploys your personal webhook
+                      </p>
+                    </div>
+                  </div>
+
+                  {provisionStatus !== "done" && (
+                    <button
+                      type="button"
+                      disabled={provisionStatus !== "idle"}
+                      onClick={() => runAutomatedProvisioning()}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-500 disabled:opacity-60"
+                    >
+                      {provisionStatus !== "idle" ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <span>Provisioning...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Rocket className="h-3.5 w-3.5" />
+                          <span>1-Click Cloud Setup</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+
+                {/* Live Progress Stepper */}
+                <div className="mt-3 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+                  {[
+                    { key: "copy", label: "1. Copy Sheet" },
+                    { key: "patch", label: "2. Customize Cells" },
+                    { key: "compile", label: "3. Compile Code.gs" },
+                    { key: "deploy", label: "4. Deploy /exec" },
+                  ].map((s, idx) => {
+                    const order = ["idle", "copy", "patch", "compile", "deploy", "done"];
+                    const curIdx = order.indexOf(provisionStatus);
+                    const done = curIdx > idx + 1 || provisionStatus === "done";
+                    const active = curIdx === idx + 1;
+                    return (
+                      <div
+                        key={s.key}
+                        className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-2 font-semibold ${
+                          done
+                            ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                            : active
+                            ? "border-amber-400 bg-amber-50 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200"
+                            : "border-[var(--pf-border)] bg-[var(--pf-surface)] text-[var(--pf-muted)]"
+                        }`}
+                      >
+                        {done ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        ) : active ? (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                        ) : (
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-slate-300 dark:bg-slate-700" />
+                        )}
+                        <span className="truncate">{s.label}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {provisionError && (
+                  <div className="mt-3 flex items-start gap-2 rounded-xl bg-red-500/10 p-3 text-xs text-red-600 dark:text-red-400">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>{provisionError}</span>
+                  </div>
+                )}
+
+                {/* Webhook URL Display + Auto-Copied Banner */}
+                {provisioning?.webAppUrl && (
+                  <div className="mt-3 space-y-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3">
+                    <div className="flex items-center justify-between text-xs font-bold text-emerald-800 dark:text-emerald-300">
+                      <span>Webhook URL Copied! Tap a Shortcut button below & press Paste when asked</span>
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        readOnly
+                        value={provisioning.webAppUrl}
+                        className="flex-1 truncate rounded-lg border border-emerald-500/30 bg-[var(--pf-surface)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--pf-text)]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleCopyWebhook()}
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white"
+                      >
+                        {copiedWebhook ? <Check className="h-3.5 w-3.5" /> : <ClipboardCopy className="h-3.5 w-3.5" />}
+                        <span>{copiedWebhook ? "Copied!" : "Copy Webhook URL"}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Graceful 403 Modal / Fallback */}
+                {api403Modal && (
+                  <div className="mt-3 space-y-3 rounded-2xl border border-amber-400/60 bg-amber-50 p-4 dark:bg-amber-950/30">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                      <div>
+                        <h4 className="text-xs font-extrabold text-amber-950 dark:text-amber-200">
+                          Turn ON Google Apps Script API (1-Time Google Toggle)
+                        </h4>
+                        <p className="mt-0.5 text-[11px] text-amber-900/80 dark:text-amber-300/80">
+                          Your personal Google Sheet is ready! Google requires you to toggle Apps Script API ON once before automated deployment can proceed.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <a
+                        href="https://script.google.com/home/usersettings"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-2 text-xs font-bold text-amber-950 hover:bg-amber-400"
+                      >
+                        <span>1. Open Apps Script Settings</span>
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          runAutomatedProvisioning(api403Modal.spreadsheetId, api403Modal.scriptId)
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-500"
+                      >
+                        <span>2. Retry Automated Deploy</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setManualMode((v) => !v)}
+                        className="rounded-xl border border-amber-500/50 px-3 py-2 text-xs font-bold text-amber-900 dark:text-amber-200"
+                      >
+                        Manual 30-Second Deploy
+                      </button>
+                    </div>
+
+                    {manualMode && (
+                      <div className="space-y-2 border-t border-amber-400/30 pt-3 text-xs">
+                        <p className="text-[11px] text-amber-950 dark:text-amber-200">
+                          1) Copy compiled Code.gs → 2) Open your Sheet → Extensions → Apps Script → Paste → Deploy → New deployment → Web App (Anyone) → 3) Paste `/exec` URL below:
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await navigator.clipboard.writeText(
+                                api403Modal.codeGs || generateAppsScript(config)
+                              );
+                              setCopiedCodeGs(true);
+                              setTimeout(() => setCopiedCodeGs(false), 1800);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-bold text-white"
+                          >
+                            <ClipboardCopy className="h-3.5 w-3.5" />
+                            <span>{copiedCodeGs ? "Code.gs Copied!" : "Copy Code.gs"}</span>
+                          </button>
+                          <a
+                            href={`https://docs.google.com/spreadsheets/d/${api403Modal.spreadsheetId}/edit`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3 py-1.5 text-xs font-bold text-[var(--pf-text)]"
+                          >
+                            <span>Open Sheet Editor</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        </div>
+                        <div className="flex gap-2">
+                          <input
+                            type="url"
+                            value={manualExecUrl}
+                            onChange={(e) => setManualExecUrl(e.target.value)}
+                            placeholder="https://script.google.com/macros/s/.../exec"
+                            className="flex-1 rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3 py-2 text-xs"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleSaveManualFallback}
+                            className="rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white"
+                          >
+                            Save URL
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* 5B: 2-Tap Apple Shortcuts Setup */}
+              <div className="space-y-3 rounded-2xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] p-4">
+                <div className="flex items-center gap-2">
+                  <Smartphone className="h-5 w-5 text-emerald-600" />
+                  <div>
+                    <h3 className="text-sm font-extrabold text-[var(--pf-text)]">
+                      Step 5B: 2-Tap Apple Shortcuts Setup (iPhone)
+                    </h3>
+                    <p className="text-[11px] text-[var(--pf-muted)]">
+                      Install both pre-configured iCloud Shortcuts and paste your copied Webhook URL when prompted.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <a
+                    href={SHORTCUT_MANUAL}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="flex flex-col justify-between rounded-2xl border border-[var(--pf-border)] bg-[var(--pf-surface)] p-3.5 transition hover:border-emerald-500/50"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-extrabold text-[var(--pf-text)]">
+                        Install Manual Logger Shortcut
+                      </span>
+                      <ExternalLink className="h-3.5 w-3.5 text-emerald-600" />
+                    </div>
+                    <p className="mt-1 text-[11px] text-[var(--pf-muted)]">
+                      Tip: Bind to Settings → Accessibility → Touch → Back Tap
+                    </p>
+                  </a>
+
+                  <a
+                    href={SHORTCUT_SMS}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="flex flex-col justify-between rounded-2xl border border-[var(--pf-border)] bg-[var(--pf-surface)] p-3.5 transition hover:border-emerald-500/50"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-extrabold text-[var(--pf-text)]">
+                        Install Finance Manager (Auto-SMS)
+                      </span>
+                      <ExternalLink className="h-3.5 w-3.5 text-emerald-600" />
+                    </div>
+                    <p className="mt-1 text-[11px] text-[var(--pf-muted)]">
+                      Runs silently whenever bank/card SMS arrives on iPhone
+                    </p>
+                  </a>
+                </div>
+
+                {/* Guided iOS Message Automation Checklist */}
+                <div className="rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] p-3.5">
+                  <h4 className="text-xs font-extrabold text-[var(--pf-text)]">
+                    iOS Personal Message Automation Checklist
+                  </h4>
+                  <ol className="mt-2 space-y-1.5 text-[11px] text-[var(--pf-muted)]">
+                    <li>1. Open Apple Shortcuts → Automation tab → tap + → Message.</li>
+                    <li>
+                      2. Create one automation per exact lowercase keyword below (
+                      <strong className="text-amber-700 dark:text-amber-300">
+                        No trailing space after each keyword
+                      </strong>
+                      ):
+                    </li>
+                  </ol>
+
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {automationKeywords.map((kw) => (
+                      <button
+                        key={kw}
+                        type="button"
+                        onClick={() => handleCopyKeyword(kw)}
+                        className="inline-flex items-center gap-1 rounded-full border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-2.5 py-1 font-mono text-[11px] font-bold text-[var(--pf-text)] hover:border-emerald-500"
+                      >
+                        <span>{kw}</span>
+                        {copiedKeyword === kw ? (
+                          <Check className="h-3 w-3 text-emerald-500" />
+                        ) : (
+                          <ClipboardCopy className="h-3 w-3 text-[var(--pf-muted)]" />
+                        )}
+                      </button>
+                    ))}
+                  </div>
+
+                  <p className="mt-2 text-[11px] text-[var(--pf-muted)]">
+                    3. Set <strong>Run Immediately = ON</strong> and link each trigger to the{" "}
+                    <strong>Finance Manager</strong> shortcut.
+                  </p>
+                </div>
+
+                {/* Test Connection Button */}
+                {provisioning?.webAppUrl && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={handleTestConnection}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3.5 py-2 text-xs font-bold text-[var(--pf-text)] hover:border-emerald-500"
+                    >
+                      <Wifi className="h-3.5 w-3.5 text-emerald-600" />
+                      <span>{pingStatus === "testing" ? "Testing..." : "Test Connection"}</span>
+                    </button>
+
+                    {pingStatus === "ok" && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                        Webhook Active & Connected!
+                      </span>
+                    )}
+                    {pingStatus === "error" && (
+                      <span className="text-xs font-semibold text-amber-600">
+                        Could not reach webhook yet — verify deployment access is Anyone.
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Footer Navigation */}
+          <div className="mt-6 flex items-center justify-between border-t border-[var(--pf-border)] pt-4">
+            <button
+              type="button"
+              disabled={step === 1}
+              onClick={() => setStep((s) => Math.max(1, s - 1) as 1 | 2 | 3 | 4 | 5)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--pf-border)] px-4 py-2 text-xs font-bold text-[var(--pf-text)] disabled:opacity-40"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>Back</span>
+            </button>
+
+            {step < 5 ? (
+              <button
+                type="button"
+                disabled={step === 4 && bucketTotal !== 100}
+                onClick={() => setStep((s) => Math.min(5, s + 1) as 1 | 2 | 3 | 4 | 5)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-5 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-500 disabled:opacity-40"
+              >
+                <span>Continue</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!provisioning && !isDemoMode}
+                onClick={() => {
+                  const finalProv = provisioning || {
+                    spreadsheetId: "demo-sheet-id",
+                    spreadsheetUrl: "https://docs.google.com/spreadsheets/",
+                    webAppUrl: "https://script.google.com/macros/s/demo-paydayflow/exec",
+                    provisionedAt: new Date().toISOString(),
+                  };
+                  onComplete(config, finalProv);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-5 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-500 disabled:opacity-40"
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                <span>Launch PaydayFlow</span>
+              </button>
+            )}
+          </div>
+        </motion.div>
+      </AnimatePresence>
+    </div>
+  );
+}

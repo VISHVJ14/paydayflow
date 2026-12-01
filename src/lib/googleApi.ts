@@ -1,0 +1,1069 @@
+import {
+  BucketStatus,
+  CreditFacilityStatus,
+  MasterPeriodMode,
+  MonthlySnapshot,
+  MonthlySummaryMetrics,
+  PaydaySummary,
+  PortfolioSummary,
+  ProvisioningState,
+  RecurringBillStatus,
+  TransactionCategory,
+  TransactionRow,
+  UserConfig,
+} from "@/types/finance";
+import { generateAppsScript, generateAppsScriptManifest } from "./appsScriptGenerator";
+
+export const GOOGLE_SCOPES = [
+  "https://www.googleapis.com/auth/drive.file",
+  "https://www.googleapis.com/auth/spreadsheets",
+  "https://www.googleapis.com/auth/script.projects",
+  "https://www.googleapis.com/auth/script.deployments",
+].join(" ");
+
+export const STARTER_TEMPLATE_SHEET_ID =
+  process.env.NEXT_PUBLIC_STARTER_TEMPLATE_SHEET_ID ||
+  "1nHlvMhPywNiC767yEZy8WD-4e3LhMvNSWiYZccJAewg";
+
+const SESSION_TOKEN_KEY = "paydayflow_oauth_session";
+const LOCAL_PREFIX = "paydayflow_user_";
+
+export class AppsScriptApiDisabledError extends Error {
+  spreadsheetId: string;
+  scriptId?: string;
+  codeGs: string;
+
+  constructor(message: string, spreadsheetId: string, codeGs: string, scriptId?: string) {
+    super(message);
+    this.name = "AppsScriptApiDisabledError";
+    this.spreadsheetId = spreadsheetId;
+    this.codeGs = codeGs;
+    this.scriptId = scriptId;
+  }
+}
+
+export interface OAuthSession {
+  accessToken: string;
+  expiresAt: number;
+  userKey: string;
+  displayName?: string;
+  email?: string;
+}
+
+export interface StoredUserBundle {
+  config: UserConfig;
+  provisioning: ProvisioningState;
+}
+
+declare global {
+  interface Window {
+    google?: {
+      accounts: {
+        oauth2: {
+          initTokenClient: (config: {
+            client_id: string;
+            scope: string;
+            callback: (resp: {
+              access_token?: string;
+              expires_in?: number;
+              error?: string;
+              error_description?: string;
+            }) => void;
+            error_callback?: (err: { type: string; message?: string }) => void;
+          }) => {
+            requestAccessToken: (opts?: { prompt?: string }) => void;
+          };
+          revoke?: (token: string, done?: () => void) => void;
+        };
+      };
+    };
+  }
+}
+
+let memoryToken: OAuthSession | null = null;
+
+export function loadGsiScript(): Promise<void> {
+  if (typeof window === "undefined") return Promise.resolve();
+  if (window.google?.accounts?.oauth2) return Promise.resolve();
+
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="https://accounts.google.com/gsi/client"]'
+    );
+    if (existing) {
+      existing.addEventListener("load", () => resolve());
+      existing.addEventListener("error", () => reject(new Error("Failed to load Google Identity Services")));
+      return;
+    }
+
+    const script = document.createElement("script");
+    script.src = "https://accounts.google.com/gsi/client";
+    script.async = true;
+    script.defer = true;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error("Failed to load Google Identity Services"));
+    document.head.appendChild(script);
+  });
+}
+
+export function getCachedSession(): OAuthSession | null {
+  if (memoryToken && memoryToken.expiresAt > Date.now() + 30_000) {
+    return memoryToken;
+  }
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = sessionStorage.getItem(SESSION_TOKEN_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as OAuthSession;
+    if (parsed.expiresAt > Date.now() + 30_000) {
+      memoryToken = parsed;
+      return parsed;
+    }
+  } catch {
+    // ignore corrupted session
+  }
+  return null;
+}
+
+function saveSession(session: OAuthSession): void {
+  memoryToken = session;
+  if (typeof window !== "undefined") {
+    sessionStorage.setItem(SESSION_TOKEN_KEY, JSON.stringify(session));
+  }
+}
+
+async function resolveUserIdentity(accessToken: string): Promise<{
+  userKey: string;
+  displayName?: string;
+  email?: string;
+}> {
+  try {
+    const infoResp = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`
+    );
+    if (infoResp.ok) {
+      const info = (await infoResp.json()) as { sub?: string; email?: string };
+      if (info.sub) {
+        return { userKey: info.sub, email: info.email };
+      }
+    }
+  } catch {
+    // ignore and try Drive about
+  }
+
+  try {
+    const aboutResp = await fetch(
+      "https://www.googleapis.com/drive/v3/about?fields=user(permissionId,displayName,emailAddress)",
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (aboutResp.ok) {
+      const data = (await aboutResp.json()) as {
+        user?: { permissionId?: string; displayName?: string; emailAddress?: string };
+      };
+      if (data.user?.permissionId) {
+        return {
+          userKey: data.user.permissionId,
+          displayName: data.user.displayName,
+          email: data.user.emailAddress,
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return { userKey: "default_google_user" };
+}
+
+export async function requestGoogleAccessToken(
+  clientId: string,
+  silent = false
+): Promise<OAuthSession> {
+  if (!clientId) {
+    throw new Error("Missing NEXT_PUBLIC_GOOGLE_CLIENT_ID in environment configuration.");
+  }
+  await loadGsiScript();
+
+  return new Promise((resolve, reject) => {
+    if (!window.google?.accounts?.oauth2) {
+      reject(new Error("Google Identity Services did not initialize."));
+      return;
+    }
+
+    const client = window.google.accounts.oauth2.initTokenClient({
+      client_id: clientId,
+      scope: GOOGLE_SCOPES,
+      callback: async (resp) => {
+        if (resp.error || !resp.access_token) {
+          reject(new Error(resp.error_description || resp.error || "Google sign-in cancelled"));
+          return;
+        }
+        const identity = await resolveUserIdentity(resp.access_token);
+        const expiresInSec = Number(resp.expires_in) || 3500;
+        const session: OAuthSession = {
+          accessToken: resp.access_token,
+          expiresAt: Date.now() + expiresInSec * 1000,
+          userKey: identity.userKey,
+          displayName: identity.displayName,
+          email: identity.email,
+        };
+        saveSession(session);
+        resolve(session);
+      },
+      error_callback: (err) => {
+        reject(new Error(err.message || err.type || "Google OAuth popup error"));
+      },
+    });
+
+    client.requestAccessToken({ prompt: silent ? "" : "consent" });
+  });
+}
+
+export function getUserStorageKey(userKey: string): string {
+  return `${LOCAL_PREFIX}${userKey}`;
+}
+
+export function loadStoredUserBundle(userKey: string): StoredUserBundle | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(getUserStorageKey(userKey));
+    if (!raw) return null;
+    return JSON.parse(raw) as StoredUserBundle;
+  } catch {
+    return null;
+  }
+}
+
+export function saveStoredUserBundle(userKey: string, bundle: StoredUserBundle): void {
+  if (typeof window === "undefined") return;
+  localStorage.setItem(getUserStorageKey(userKey), JSON.stringify(bundle));
+}
+
+export function clearAllLocalState(): void {
+  const token = memoryToken?.accessToken;
+  memoryToken = null;
+  if (typeof window === "undefined") return;
+
+  if (token && window.google?.accounts?.oauth2?.revoke) {
+    try {
+      window.google.accounts.oauth2.revoke(token);
+    } catch {
+      // ignore
+    }
+  }
+
+  sessionStorage.clear();
+  const keysToRemove: string[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (key && key.startsWith("paydayflow_")) {
+      keysToRemove.push(key);
+    }
+  }
+  keysToRemove.forEach((k) => localStorage.removeItem(k));
+}
+
+async function googleFetch<T>(url: string, accessToken: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+      ...(init?.headers || {}),
+    },
+  });
+
+  if (!resp.ok) {
+    let message = `Google API error (${resp.status})`;
+    try {
+      const errBody = (await resp.json()) as { error?: { message?: string; status?: string } };
+      if (errBody?.error?.message) {
+        message = errBody.error.message;
+      }
+    } catch {
+      // ignore parse failure
+    }
+    const err = new Error(message) as Error & { status?: number };
+    err.status = resp.status;
+    throw err;
+  }
+
+  return (await resp.json()) as T;
+}
+
+/**
+ * Discovers an existing PaydayFlow spreadsheet in the user's Drive and restores
+ * its config + provisioning metadata from _MasterData!BZ1:CA2.
+ */
+export async function discoverExistingWorkspace(
+  accessToken: string
+): Promise<StoredUserBundle | null> {
+  const q = encodeURIComponent(
+    "mimeType='application/vnd.google-apps.spreadsheet' and trashed=false and (appProperties has { key='paydayflow' and value='true' } or name contains 'Financial Manager')"
+  );
+  const driveRes = await googleFetch<{
+    files?: { id: string; name: string; webViewLink?: string }[];
+  }>(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,webViewLink)&orderBy=modifiedTime desc&pageSize=5`,
+    accessToken
+  );
+
+  const file = driveRes.files?.[0];
+  if (!file) return null;
+
+  try {
+    const metaRes = await googleFetch<{ values?: string[][] }>(
+      `https://sheets.googleapis.com/v4/spreadsheets/${file.id}/values/${encodeURIComponent(
+        "_MasterData!BZ1:CA2"
+      )}`,
+      accessToken
+    );
+
+    const rawJson = metaRes.values?.[0]?.[1] || metaRes.values?.[0]?.[0];
+    if (rawJson) {
+      const parsed = JSON.parse(rawJson) as {
+        config: UserConfig;
+        scriptId?: string;
+        webAppUrl?: string;
+        provisionedAt?: string;
+      };
+      if (parsed.config) {
+        return {
+          config: parsed.config,
+          provisioning: {
+            spreadsheetId: file.id,
+            spreadsheetUrl:
+              file.webViewLink || `https://docs.google.com/spreadsheets/d/${file.id}/edit`,
+            scriptId: parsed.scriptId,
+            webAppUrl: parsed.webAppUrl,
+            provisionedAt: parsed.provisionedAt || new Date().toISOString(),
+          },
+        };
+      }
+    }
+  } catch {
+    // Sheet found but hidden metadata not written yet
+  }
+
+  return null;
+}
+
+export function formatMonthTabName(date: Date, timezone = "Asia/Kolkata"): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    month: "short",
+    year: "numeric",
+  }).formatToParts(date);
+  const m = parts.find((p) => p.type === "month")?.value ?? "Jan";
+  const y = parts.find((p) => p.type === "year")?.value ?? "2026";
+  return `${m} ${y}`;
+}
+
+export function getActiveMonthTabCandidate(
+  config: UserConfig,
+  availableTabs: string[],
+  now = new Date()
+): string {
+  const tz = config.timezone || "Asia/Kolkata";
+  const day = Number(
+    new Intl.DateTimeFormat("en-US", { timeZone: tz, day: "numeric" }).format(now)
+  );
+  const currentTab = formatMonthTabName(now, tz);
+
+  if (day >= (config.rolloverDay || 25)) {
+    const nextMonthDate = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+    const nextTab = formatMonthTabName(nextMonthDate, tz);
+    if (availableTabs.includes(nextTab)) {
+      return nextTab;
+    }
+  }
+
+  if (availableTabs.includes(currentTab)) {
+    return currentTab;
+  }
+
+  return availableTabs[0] || currentTab;
+}
+
+export function isMonthlyTabTitle(title: string): boolean {
+  return /^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{4}$/.test(title.trim());
+}
+
+/**
+ * Step 5A.1 + 5A.2: Copy Starter Template & Patch User Customizations into Sheet.
+ */
+export async function copyAndCustomizeTemplate(
+  accessToken: string,
+  config: UserConfig
+): Promise<{ spreadsheetId: string; spreadsheetUrl: string }> {
+  const ownerTitle = `${config.firstName.trim() || "My"} Financial Manager`;
+  const copied = await googleFetch<{ id: string; webViewLink?: string }>(
+    `https://www.googleapis.com/drive/v3/files/${STARTER_TEMPLATE_SHEET_ID}/copy?fields=id,webViewLink`,
+    accessToken,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        name: ownerTitle,
+        appProperties: { paydayflow: "true" },
+      }),
+    }
+  );
+
+  const spreadsheetId = copied.id;
+  const spreadsheetUrl =
+    copied.webViewLink || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
+
+  // Inspect _Template!M18:P38 & _MasterData!V4:X4 dynamically so we never overwrite formulas
+  const inspectRes = await googleFetch<{
+    valueRanges: { range: string; values?: string[][] }[];
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=${encodeURIComponent(
+      "_Template!M31:P38"
+    )}&ranges=${encodeURIComponent("_MasterData!V4:X4")}&valueRenderOption=FORMULA`,
+    accessToken
+  );
+
+  const bucketGrid = inspectRes.valueRanges?.[0]?.values || [];
+  const dataUpdates: { range: string; values: (string | number)[][] }[] = [];
+
+  // 1. Master Dashboard!A1 title
+  const upperName = (config.firstName.trim() || "MY").toUpperCase();
+  dataUpdates.push({
+    range: "'Master Dashboard'!A1",
+    values: [[`${upperName}'S FINANCE HUB — WEALTH COMMAND CENTER`]],
+  });
+
+  // 2. _Template Credit Facilities Names (M2:M4) & Limits (O2:O4)
+  dataUpdates.push({
+    range: "_Template!M2:M4",
+    values: config.creditFacilities.map((f) => [f.enabled ? f.name : `${f.name} (Disabled)`]),
+  });
+  dataUpdates.push({
+    range: "_Template!O2:O4",
+    values: config.creditFacilities.map((f) => [f.enabled ? Number(f.limit) || 0 : 0]),
+  });
+
+  // 3. _Template Fixed Recurring Bills Labels (M18:M23) & Amounts (O18:O23)
+  dataUpdates.push({
+    range: "_Template!M18:M23",
+    values: config.recurringBills.slice(0, 6).map((b) => [b.label]),
+  });
+  dataUpdates.push({
+    range: "_Template!O18:O23",
+    values: config.recurringBills.slice(0, 6).map((b) => [Number(b.amount) || 0]),
+  });
+
+  // 4. Patch 5-Bucket Split percentages safely by finding numeric percentage cells in M31:P38
+  const bucketShares = [
+    config.buckets.house / 100,
+    config.buckets.investment / 100,
+    config.buckets.travel / 100,
+    config.buckets.guiltFree / 100,
+    config.buckets.savings / 100,
+  ];
+  let pctColOffset = -1;
+  let pctStartRowOffset = -1;
+  for (let r = 0; r < bucketGrid.length; r++) {
+    for (let c = 0; c < (bucketGrid[r]?.length || 0); c++) {
+      const val = Number(bucketGrid[r][c]);
+      if (Math.abs(val - 0.35) < 0.01) {
+        pctColOffset = c;
+        pctStartRowOffset = r;
+        break;
+      }
+    }
+    if (pctColOffset !== -1) break;
+  }
+  if (pctColOffset !== -1 && pctStartRowOffset !== -1) {
+    const colLetter = ["M", "N", "O", "P"][pctColOffset];
+    const startSheetRow = 31 + pctStartRowOffset;
+    if (colLetter) {
+      dataUpdates.push({
+        range: `_Template!${colLetter}${startSheetRow}:${colLetter}${startSheetRow + 4}`,
+        values: bucketShares.map((s) => [s]),
+      });
+    }
+  }
+
+  // 5. _MasterData Credit Facilities (BL4:BL6, BO4:BO6) & Investment Vehicles (BS4:BS6, BU4:BU6)
+  dataUpdates.push({
+    range: "_MasterData!BL4:BL6",
+    values: config.creditFacilities.map((f) => [f.name]),
+  });
+  dataUpdates.push({
+    range: "_MasterData!BO4:BO6",
+    values: config.creditFacilities.map((f) => [f.enabled ? Number(f.limit) || 0 : 0]),
+  });
+  dataUpdates.push({
+    range: "_MasterData!BS4:BS6",
+    values: config.investmentVehicles.map((v) => [v.name]),
+  });
+  dataUpdates.push({
+    range: "_MasterData!BU4:BU6",
+    values: config.investmentVehicles.map((v) => [Number(v.openingCorpus) || 0]),
+  });
+
+  // 6. Hidden metadata in _MasterData!BZ1:CA1 for zero-DB cross-device sync
+  dataUpdates.push({
+    range: "_MasterData!BZ1:CA1",
+    values: [
+      [
+        "PAYDAYFLOW_META_V1",
+        JSON.stringify({
+          config,
+          provisionedAt: new Date().toISOString(),
+        }),
+      ],
+    ],
+  });
+
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+    accessToken,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        valueInputOption: "USER_ENTERED",
+        data: dataUpdates,
+      }),
+    }
+  );
+
+  // Ensure initial active month tab exists at Tab 2
+  const initialTab = formatMonthTabName(new Date(), config.timezone);
+  await ensureMonthTabExists(accessToken, spreadsheetId, initialTab);
+
+  return { spreadsheetId, spreadsheetUrl };
+}
+
+export async function saveMetadataToSheet(
+  accessToken: string,
+  spreadsheetId: string,
+  bundle: { config: UserConfig; scriptId?: string; webAppUrl?: string; provisionedAt: string }
+): Promise<void> {
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+      "_MasterData!BZ1:CA1"
+    )}?valueInputOption=RAW`,
+    accessToken,
+    {
+      method: "PUT",
+      body: JSON.stringify({
+        range: "_MasterData!BZ1:CA1",
+        majorDimension: "ROWS",
+        values: [["PAYDAYFLOW_META_V1", JSON.stringify(bundle)]],
+      }),
+    }
+  );
+}
+
+/**
+ * Ensures a monthly tab cloned from _Template exists and sits at Tab 2.
+ */
+export async function ensureMonthTabExists(
+  accessToken: string,
+  spreadsheetId: string,
+  tabName: string
+): Promise<void> {
+  const meta = await googleFetch<{
+    sheets: { properties: { sheetId: number; title: string; index: number } }[];
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties(sheetId,title,index)`,
+    accessToken
+  );
+
+  const exists = meta.sheets.some((s) => s.properties.title === tabName);
+  if (exists) return;
+
+  const templateSheet = meta.sheets.find((s) => s.properties.title === "_Template");
+  if (!templateSheet) return;
+
+  const dupRes = await googleFetch<{
+    replies: { duplicateSheet?: { properties: { sheetId: number } } }[];
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+    accessToken,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        requests: [
+          {
+            duplicateSheet: {
+              sourceSheetId: templateSheet.properties.sheetId,
+              insertSheetIndex: 1,
+              newSheetName: tabName,
+            },
+          },
+        ],
+      }),
+    }
+  );
+
+  const createdId = dupRes.replies?.[0]?.duplicateSheet?.properties?.sheetId;
+  if (createdId !== undefined) {
+    await googleFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+      accessToken,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          requests: [
+            {
+              updateSheetProperties: {
+                properties: { sheetId: createdId, hidden: false, index: 1 },
+                fields: "hidden,index",
+              },
+            },
+          ],
+        }),
+      }
+    );
+  }
+}
+
+/**
+ * Step 5A.3 + 5A.4: Compile Code.gs, create bound Apps Script project, push content,
+ * create immutable version, and deploy Web App (/exec).
+ */
+export async function provisionAppsScriptWebApp(
+  accessToken: string,
+  spreadsheetId: string,
+  config: UserConfig,
+  existingScriptId?: string
+): Promise<{ scriptId: string; webAppUrl: string }> {
+  const codeGs = generateAppsScript(config);
+  const manifestJson = generateAppsScriptManifest(config.timezone);
+
+  let scriptId = existingScriptId;
+
+  try {
+    if (!scriptId) {
+      const project = await googleFetch<{ scriptId: string }>(
+        "https://script.googleapis.com/v1/projects",
+        accessToken,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            title: `${config.firstName.trim() || "PaydayFlow"} Engine`,
+            parentId: spreadsheetId,
+          }),
+        }
+      );
+      scriptId = project.scriptId;
+    }
+
+    await googleFetch(
+      `https://script.googleapis.com/v1/projects/${scriptId}/content`,
+      accessToken,
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          files: [
+            { name: "Code", type: "SERVER_JS", source: codeGs },
+            { name: "appsscript", type: "JSON", source: manifestJson },
+          ],
+        }),
+      }
+    );
+
+    const version = await googleFetch<{ versionNumber: number }>(
+      `https://script.googleapis.com/v1/projects/${scriptId}/versions`,
+      accessToken,
+      {
+        method: "POST",
+        body: JSON.stringify({ description: "PaydayFlow Web App v1.0" }),
+      }
+    );
+
+    const deployment = await googleFetch<{
+      deploymentId: string;
+      entryPoints?: { entryPointType: string; webApp?: { url: string } }[];
+    }>(
+      `https://script.googleapis.com/v1/projects/${scriptId}/deployments`,
+      accessToken,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          versionNumber: version.versionNumber,
+          manifestFileName: "appsscript",
+          description: "PaydayFlow Live Webhook",
+        }),
+      }
+    );
+
+    const webAppUrl =
+      deployment.entryPoints?.find((ep) => ep.webApp?.url)?.webApp?.url ||
+      `https://script.google.com/macros/s/${deployment.deploymentId}/exec`;
+
+    return { scriptId, webAppUrl };
+  } catch (err) {
+    const status = (err as { status?: number }).status;
+    if (status === 403 || (err instanceof Error && /Apps Script API/i.test(err.message))) {
+      throw new AppsScriptApiDisabledError(
+        "Google Apps Script API is not enabled for your Google account.",
+        spreadsheetId,
+        codeGs,
+        scriptId
+      );
+    }
+    throw err;
+  }
+}
+
+function parseSheetNum(val: unknown): number {
+  if (typeof val === "number") return isNaN(val) ? 0 : val;
+  const cleaned = String(val ?? "0").replace(/[^0-9.-]/g, "");
+  const n = parseFloat(cleaned);
+  return isNaN(n) ? 0 : n;
+}
+
+function parseSheetPct(val: unknown): number {
+  const s = String(val ?? "0").trim();
+  const hasPct = s.includes("%");
+  const n = parseSheetNum(s);
+  if (!hasPct && n > 0 && n <= 1) {
+    return Math.round(n * 1000) / 10;
+  }
+  return Math.round(n * 10) / 10;
+}
+
+function normalizeStatus(val: unknown): "Paid" | "Pending" | "N/A" {
+  const s = String(val ?? "").trim().toLowerCase();
+  if (s === "paid" || s === "done" || s === "✓") return "Paid";
+  if (s === "n/a" || s === "na" || s === "-") return "N/A";
+  return "Pending";
+}
+
+export async function fetchSyncedFinanceData(
+  accessToken: string,
+  spreadsheetId: string,
+  config: UserConfig,
+  requestedTab?: string,
+  periodMode: MasterPeriodMode = "Single Month"
+): Promise<{
+  snapshot: MonthlySnapshot;
+  portfolio: PortfolioSummary;
+  activeTab: string;
+}> {
+  const meta = await googleFetch<{
+    sheets: { properties: { title: string; hidden?: boolean } }[];
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties(title,hidden)`,
+    accessToken
+  );
+
+  const monthlyTabs = meta.sheets
+    .map((s) => s.properties.title)
+    .filter(isMonthlyTabTitle);
+
+  const activeTab =
+    requestedTab && monthlyTabs.includes(requestedTab)
+      ? requestedTab
+      : getActiveMonthTabCandidate(config, monthlyTabs);
+
+  const qTab = `'${activeTab.replace(/'/g, "''")}'`;
+  const ranges = [
+    `${qTab}!A2:H500`,
+    `${qTab}!J1:K11`,
+    `${qTab}!M1:P4`,
+    `${qTab}!M8:P44`,
+    "_MasterData!BS4:BV6",
+    "_MasterData!A4:AD245",
+  ];
+
+  const query = ranges.map((r) => `ranges=${encodeURIComponent(r)}`).join("&");
+  const batch = await googleFetch<{
+    valueRanges: { values?: string[][] }[];
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${query}&valueRenderOption=UNFORMATTED_VALUE`,
+    accessToken
+  );
+
+  const txGrid = batch.valueRanges?.[0]?.values || [];
+  const kpiGrid = batch.valueRanges?.[1]?.values || [];
+  const ccGrid = batch.valueRanges?.[2]?.values || [];
+  const allocGrid = batch.valueRanges?.[3]?.values || [];
+  const vehiclesGrid = batch.valueRanges?.[4]?.values || [];
+  const masterRows = batch.valueRanges?.[5]?.values || [];
+
+  const transactions: TransactionRow[] = [];
+  txGrid.forEach((row, idx) => {
+    const dateVal = String(row[0] || "").trim();
+    const amount = parseSheetNum(row[5]);
+    if (!dateVal && amount === 0 && !row[4]) return;
+
+    const rawDate =
+      typeof row[0] === "number"
+        ? new Date(Math.round((Number(row[0]) - 25569) * 86400 * 1000))
+            .toISOString()
+            .slice(0, 10)
+        : dateVal.slice(0, 10);
+
+    transactions.push({
+      rowIndex: idx + 2,
+      date: rawDate,
+      bank: String(row[1] || ""),
+      type: String(row[2] || "").toLowerCase() === "credit" ? "Credit" : "Debit",
+      category: (String(row[3] || "Variable Expenses") as TransactionCategory),
+      merchant: String(row[4] || ""),
+      amount,
+      mode: String(row[6] || "Manual"),
+      rawSms: String(row[7] || ""),
+    });
+  });
+
+  // Read J1:K11
+  const kCol = (rowIdx1Based: number) => parseSheetNum(kpiGrid[rowIdx1Based - 1]?.[1]);
+  const summary: MonthlySummaryMetrics = {
+    balanceBroughtForward: kCol(2),
+    totalIncome: kCol(3),
+    totalAvailable: kCol(4),
+    fixedLiabilities: kCol(5),
+    variableSpend: kCol(6),
+    totalOperatingSpend: kCol(7),
+    netInvestments: kCol(8),
+    netCashSurplus: kCol(9),
+    saveInvestRate: parseSheetPct(kpiGrid[9]?.[1]),
+    currentBankBalance: kCol(11),
+  };
+
+  // If Single Month is empty (e.g. brand new sheet before transactions), compute live fallback from tx
+  if (summary.currentBankBalance === 0 && transactions.length > 0) {
+    const allCredits = transactions
+      .filter((t) => t.type === "Credit")
+      .reduce((s, t) => s + t.amount, 0);
+    const nonCardDebits = transactions
+      .filter((t) => t.type === "Debit" && t.mode !== "Credit Card" && t.mode !== "Credit Line")
+      .reduce((s, t) => s + t.amount, 0);
+    summary.currentBankBalance = Math.max(0, allCredits - nonCardDebits);
+  }
+
+  // Overall / Single Year aggregation from _MasterData if user switches mode
+  if (periodMode !== "Single Month" && masterRows.length > 0) {
+    const activeYear = activeTab.split(" ")[1] || String(new Date().getFullYear());
+    const matchingRows = masterRows.filter((r) => {
+      const label = String(r[0] || "").trim();
+      if (!label) return false;
+      if (periodMode === "Single Year") return label.includes(activeYear);
+      return true;
+    });
+
+    if (matchingRows.length > 0) {
+      const sumCol = (colIdx: number) =>
+        matchingRows.reduce((acc, r) => acc + parseSheetNum(r[colIdx]), 0);
+      const aggIncome = sumCol(2);
+      const aggOpSpend = sumCol(6);
+      const aggInv = sumCol(7);
+      if (aggIncome > 0 || aggOpSpend > 0 || aggInv > 0) {
+        summary.totalIncome = aggIncome;
+        summary.totalOperatingSpend = aggOpSpend;
+        summary.netInvestments = aggInv;
+        summary.saveInvestRate =
+          aggIncome > 0 ? Math.round((aggInv / aggIncome) * 1000) / 10 : 0;
+      }
+    }
+  }
+
+  // Credit Facilities M1:P4 (rows 2..4 -> indices 1..3)
+  const creditFacilities: CreditFacilityStatus[] = [1, 2, 3].map((rIdx, i) => {
+    const row = ccGrid[rIdx] || [];
+    const name = String(row[0] || config.creditFacilities[i]?.name || `Card ${i + 1}`);
+    const spent = parseSheetNum(row[1]);
+    const limit = parseSheetNum(row[2]) || config.creditFacilities[i]?.limit || 0;
+    const utilization = limit > 0 ? Math.round((spent / limit) * 1000) / 10 : parseSheetPct(row[3]);
+    return {
+      name,
+      spent,
+      limit,
+      utilization,
+      available: Math.max(0, limit - spent),
+      isBnpl: Boolean(config.creditFacilities[i]?.isBnpl),
+    };
+  });
+
+  // Helper to read relative row from M8:P44 (row 8 is index 0)
+  const allocRow = (sheetRow: number) => allocGrid[sheetRow - 8] || [];
+
+  const openingBalance = parseSheetNum(allocRow(9)[2] ?? allocRow(9)[1]) || summary.balanceBroughtForward;
+  const salary = parseSheetNum(allocRow(10)[2] ?? allocRow(10)[1]);
+  const totalAvailable = parseSheetNum(allocRow(11)[2] ?? allocRow(11)[1]) || openingBalance + salary;
+  const totalRecurringAndDebts = parseSheetNum(allocRow(12)[2] ?? allocRow(12)[1]);
+  const finalAllocationFund =
+    parseSheetNum(allocRow(13)[2] ?? allocRow(13)[1]) ||
+    Math.max(0, totalAvailable - totalRecurringAndDebts);
+
+  // Bills M18:P26 (9 rows: 18..23 fixed, 24..26 credit dues)
+  const bills: RecurringBillStatus[] = [];
+  for (let r = 18; r <= 26; r++) {
+    const row = allocRow(r);
+    const label = String(row[0] || "").trim();
+    if (!label) continue;
+    const amount = parseSheetNum(row[2]);
+    const status = amount <= 0 ? "N/A" : normalizeStatus(row[3]);
+    bills.push({
+      label,
+      amount,
+      status,
+      isCreditDue: r >= 24,
+    });
+  }
+
+  // 5-Bucket Split M31:P38
+  const bucketDefs: {
+    key: BucketStatus["key"];
+    label: string;
+    pct: number;
+    bank: BucketStatus["targetBank"];
+    row: number;
+  }[] = [
+    { key: "house", label: "House Expenses", pct: config.buckets.house, bank: "Spending Bank", row: 32 },
+    { key: "investment", label: "Investment", pct: config.buckets.investment, bank: "Savings / RD Bank", row: 33 },
+    { key: "travel", label: "Travel", pct: config.buckets.travel, bank: "Spending Bank", row: 34 },
+    { key: "guiltFree", label: "Guilt-Free", pct: config.buckets.guiltFree, bank: "Spending Bank", row: 35 },
+    { key: "savings", label: "Savings & Emergency", pct: config.buckets.savings, bank: "Savings / RD Bank", row: 36 },
+  ];
+
+  const buckets: BucketStatus[] = bucketDefs.map((def) => {
+    const row = allocRow(def.row);
+    const allocatedFromSheet = parseSheetNum(row[2]);
+    const allocated =
+      allocatedFromSheet > 0 ? allocatedFromSheet : Math.round((finalAllocationFund * def.pct) / 100);
+    let spent = 0;
+    if (def.key === "house") spent = summary.fixedLiabilities;
+    else if (def.key === "investment") spent = summary.netInvestments;
+    else if (def.key === "travel") {
+      spent = transactions
+        .filter((t) => t.type === "Debit" && t.category === "Transport & Fuel")
+        .reduce((s, t) => s + t.amount, 0);
+    } else if (def.key === "guiltFree") {
+      spent = transactions
+        .filter(
+          (t) =>
+            t.type === "Debit" &&
+            ["Food & Groceries", "Shopping", "Entertainment", "Variable Expenses"].includes(
+              t.category
+            )
+        )
+        .reduce((s, t) => s + t.amount, 0);
+    }
+    return {
+      key: def.key,
+      label: String(row[0] || def.label),
+      percentage: def.pct,
+      targetBank: def.bank,
+      allocated,
+      spent,
+      remaining: Math.max(0, allocated - spent),
+    };
+  });
+
+  const spendingPct = config.buckets.house + config.buckets.travel + config.buckets.guiltFree;
+  const savingsPct = config.buckets.investment + config.buckets.savings;
+
+  const paydaySummary: PaydaySummary = {
+    openingBalance,
+    salary,
+    totalAvailable,
+    totalRecurringAndDebts,
+    finalAllocationFund,
+    spendingBankTotal: Math.round((finalAllocationFund * spendingPct) / 100),
+    savingsBankTotal: Math.round((finalAllocationFund * savingsPct) / 100),
+  };
+
+  // Portfolio Vehicles (_MasterData!BS4:BV6 + cumulative monthly columns V:X = indices 21..23)
+  const vehicles = [0, 1, 2].map((i) => {
+    const row = vehiclesGrid[i] || [];
+    const name = String(row[0] || config.investmentVehicles[i]?.name || `Vehicle ${i + 1}`);
+    const openingCorpus = parseSheetNum(row[2]) || config.investmentVehicles[i]?.openingCorpus || 0;
+    const totalFromSheet = parseSheetNum(row[3]);
+    const cumulativeCols = masterRows.reduce((acc, mr) => acc + parseSheetNum(mr[21 + i]), 0);
+    const totalCorpus = totalFromSheet > 0 ? totalFromSheet : openingCorpus + cumulativeCols;
+
+    const kw = (config.investmentVehicles[i]?.smsKeyword || name).toLowerCase();
+    const monthlyAdded = transactions
+      .filter(
+        (t) =>
+          t.type === "Debit" &&
+          t.category === "RD / SIP / Investments" &&
+          `${t.merchant} ${t.rawSms}`.toLowerCase().includes(kw)
+      )
+      .reduce((s, t) => s + t.amount, 0);
+
+    return {
+      name,
+      openingCorpus,
+      monthlyAdded,
+      totalCorpus,
+      targetAmount: config.investmentVehicles[i]?.targetAmount || 200000,
+    };
+  });
+
+  const verificationStatus = String(allocRow(42)[1] || allocRow(41)[1] || "Verified");
+
+  return {
+    activeTab,
+    snapshot: {
+      tabName: activeTab,
+      summary,
+      creditFacilities,
+      paydaySummary,
+      bills,
+      buckets,
+      verificationStatus,
+      transactions: [...transactions].reverse(),
+      availableTabs: monthlyTabs,
+    },
+    portfolio: {
+      vehicles,
+      totalCorpus: vehicles.reduce((s, v) => s + v.totalCorpus, 0),
+      monthlyTotalAdded: vehicles.reduce((s, v) => s + v.monthlyAdded, 0),
+    },
+  };
+}
+
+export async function appendTransactionToSheet(
+  accessToken: string,
+  spreadsheetId: string,
+  tabName: string,
+  tx: Omit<TransactionRow, "rowIndex">
+): Promise<void> {
+  await ensureMonthTabExists(accessToken, spreadsheetId, tabName);
+  const qTab = `'${tabName.replace(/'/g, "''")}'`;
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+      `${qTab}!A2:H500`
+    )}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+    accessToken,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        values: [[tx.date, tx.bank, tx.type, tx.category, tx.merchant, tx.amount, tx.mode, tx.rawSms]],
+      }),
+    }
+  );
+}
+
+export async function updateTransactionCategoryInSheet(
+  accessToken: string,
+  spreadsheetId: string,
+  tabName: string,
+  rowIndex: number,
+  newCategory: TransactionCategory
+): Promise<void> {
+  const qTab = `'${tabName.replace(/'/g, "''")}'`;
+  const range = `${qTab}!D${rowIndex}`;
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+      range
+    )}?valueInputOption=USER_ENTERED`,
+    accessToken,
+    {
+      method: "PUT",
+      body: JSON.stringify({
+        range,
+        majorDimension: "ROWS",
+        values: [[newCategory]],
+      }),
+    }
+  );
+}

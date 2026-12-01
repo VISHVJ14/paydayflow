@@ -1,0 +1,519 @@
+import { TransactionCategory, TransactionType, UserConfig } from "@/types/finance";
+
+export interface ParsedSmsResult {
+  skipped: boolean;
+  skipReason?: string;
+  date: string;
+  bank: string;
+  type: TransactionType;
+  category: TransactionCategory;
+  merchant: string;
+  amount: number;
+  mode: string;
+  rawSms: string;
+  cleanedSms: string;
+  isSalaryCredit: boolean;
+}
+
+const FOOTER_SPLIT_REGEX =
+  /to dispute|call 1800|to convert this txn|avl lmt|avl bal|available balance|reward points|not you\?|sms block/i;
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function getTodayIso(timezone: string): string {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone || "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date());
+    const y = parts.find((p) => p.type === "year")?.value ?? "2026";
+    const m = parts.find((p) => p.type === "month")?.value ?? "01";
+    const d = parts.find((p) => p.type === "day")?.value ?? "01";
+    return `${y}-${m}-${d}`;
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+export function stripSmsFooter(sms: string): string {
+  return sms.split(FOOTER_SPLIT_REGEX)[0].trim();
+}
+
+export function categorizeTransaction(
+  merchant: string,
+  cleanSms: string,
+  type: TransactionType,
+  bank: string,
+  mode: string,
+  config: UserConfig
+): TransactionCategory {
+  const haystack = `${merchant} ${cleanSms}`.toLowerCase();
+
+  // 1. Account / RD closure credits -> RD / SIP / Investments
+  if (
+    type === "Credit" &&
+    /\b(acct closure|account closure|rd closure|rd maturity|maturity proceeds)\b/i.test(haystack)
+  ) {
+    return "RD / SIP / Investments";
+  }
+
+  // 2. Credit Card / BNPL bill payments (when paid from a bank account, not spent on the card)
+  const isCardSpendMode = mode === "Credit Card" || mode === "Credit Line";
+  if (
+    !isCardSpendMode &&
+    /\b(credit card bill|cc bill|card payment|credit card payment|pay later bill|bnpl bill|billdesk.*card|cred\s*pay|cred\.club)\b/i.test(
+      haystack
+    )
+  ) {
+    return "Internal Transfer";
+  }
+
+  // 3. Salary credit check
+  if (type === "Credit") {
+    const salaryKw = (config.salarySmsKeyword || "SALARY").trim();
+    const salaryRegex = salaryKw
+      ? new RegExp(`\\b${escapeRegex(salaryKw)}\\b|\\bsalary\\b|\\bpayroll\\b`, "i")
+      : /\bsalary\b|\bpayroll\b/i;
+
+    if (salaryRegex.test(haystack)) {
+      return "Salary";
+    }
+    if (/\b(refund|cashback|reversal|reversed|reward credit)\b/i.test(haystack)) {
+      return "Refund / Cashback";
+    }
+    if (/\b(dividend|rd\b|sip\b|mutual fund|redemption)\b/i.test(haystack)) {
+      return "RD / SIP / Investments";
+    }
+    return "Other Income";
+  }
+
+  // 4. Deposit funding rules (e.g., "dr tran for f" restricted to RD / Salary bank)
+  const salaryBankLower = (config.salaryBankName || "").trim().toLowerCase();
+  const isSalaryOrRdBank = salaryBankLower && bank.toLowerCase() === salaryBankLower;
+  if (isSalaryOrRdBank && /\bdr tran for f\b/i.test(haystack)) {
+    return "RD / SIP / Investments";
+  }
+
+  // 5. User-configured investment vehicle keywords (strict word boundaries)
+  for (const vehicle of config.investmentVehicles) {
+    const kw = (vehicle.smsKeyword || vehicle.name || "").trim();
+    if (!kw) continue;
+    const parts = kw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      const re = new RegExp(`\\b${escapeRegex(part)}\\b`, "i");
+      if (re.test(haystack)) {
+        return "RD / SIP / Investments";
+      }
+    }
+  }
+
+  // Generic investment keywords with strict \b word boundaries so "OneCard" / "card" never match "rd"
+  if (
+    /\b(rd|recurring deposit|sip|mutual fund|zerodha|groww|kuvera|coin|ppf|nps|epf|etf|sinking fund)\b/i.test(
+      haystack
+    )
+  ) {
+    return "RD / SIP / Investments";
+  }
+
+  // 6. User-configured recurring fixed bills
+  for (const bill of config.recurringBills) {
+    if (!bill.smsKeyword) continue;
+    const parts = bill.smsKeyword
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      const re = new RegExp(`\\b${escapeRegex(part)}\\b`, "i");
+      if (re.test(haystack)) {
+        const lowerLabel = bill.label.toLowerCase();
+        if (/\b(sip|rd)\b/.test(lowerLabel)) {
+          return "RD / SIP / Investments";
+        }
+        return "Fixed Liabilities";
+      }
+    }
+  }
+
+  if (
+    /\b(rent|emi|loan|mortgage|electricity|bescom|tneb|mseb|water bill|gas bill|broadband|wifi|fiber|airtel|jio|act fibernet|insurance|lic|premium|tuition)\b/i.test(
+      haystack
+    )
+  ) {
+    return "Fixed Liabilities";
+  }
+
+  if (
+    /\b(swiggy|zomato|zepto|blinkit|instamart|bigbasket|dmart|grocery|groceries|restaurant|cafe|coffee|starbucks|chai|bakery|food|dining|kfc|mcdonald|dominos|pizza|biryani|supermarket)\b/i.test(
+      haystack
+    )
+  ) {
+    return "Food & Groceries";
+  }
+
+  if (
+    /\b(uber|ola|rapido|namma yatri|metro|irctc|rail|flight|indigo|air india|vistara|petrol|diesel|fuel|hpcl|bpcl|iocl|shell|fastag|toll|parking|cab|auto)\b/i.test(
+      haystack
+    )
+  ) {
+    return "Transport & Fuel";
+  }
+
+  if (
+    /\b(amazon|flipkart|myntra|ajio|nykaa|meesho|croma|reliance digital|apple|ikea|decathlon|zara|h&m|uniqlo|mall|shopping|apparel|electronics)\b/i.test(
+      haystack
+    )
+  ) {
+    return "Shopping";
+  }
+
+  if (
+    /\b(netflix|spotify|prime video|hotstar|youtube|bookmyshow|pvr|inox|cinema|movie|gaming|steam|playstation|concert|club|bar|pub)\b/i.test(
+      haystack
+    )
+  ) {
+    return "Entertainment";
+  }
+
+  if (
+    /\b(pharmacy|apollo|1mg|pharmeasy|medplus|hospital|clinic|doctor|dental|lab|diagnostics|cult\.fit|gym|health|medical)\b/i.test(
+      haystack
+    )
+  ) {
+    return "Health";
+  }
+
+  return "Variable Expenses";
+}
+
+function extractMerchant(cleanSms: string): string {
+  const tidy = (s: string) => s.trim().replace(/\s+/g, " ").replace(/[.,;:]+$/, "");
+
+  // 1. Multi-line UPI: UPI/P2[AM]/123456/MerchantName
+  const multiLineUpi = cleanSms.match(/UPI\/P2[AM]\/\d+\/([^/\r\n]+)/i);
+  if (multiLineUpi && tidy(multiLineUpi[1])) {
+    return tidy(multiLineUpi[1]);
+  }
+
+  // 2. CC UPI: for UPI-123456-MerchantName
+  const ccUpi = cleanSms.match(/\bfor\s+UPI-\d+-([^.\r\n]+)/i);
+  if (ccUpi && tidy(ccUpi[1])) {
+    return tidy(ccUpi[1]);
+  }
+
+  // 3. Semicolon UPI: ; MerchantName credited
+  const semiUpi = cleanSms.match(/;\s*([^;\r\n]+?)\s+credited\b/i);
+  if (semiUpi && tidy(semiUpi[1])) {
+    return tidy(semiUpi[1]);
+  }
+
+  // 4. spent at/on <merchant>
+  const spentAt = cleanSms.match(
+    /\bspent\s+(?:at|on)\s+([^.\r\n]+?)(?:\s+on\s+\d|\s+via\s|\s+using\s|$)/i
+  );
+  if (spentAt && tidy(spentAt[1])) {
+    return tidy(spentAt[1]);
+  }
+
+  // 5. Info: <merchant>
+  const infoMatch = cleanSms.match(/\bInfo[:\s-]+([^.\r\n]+)/i);
+  if (infoMatch && tidy(infoMatch[1])) {
+    return tidy(infoMatch[1]);
+  }
+
+  // 6. at <merchant> / to <merchant> / from <merchant>
+  const atToFrom = cleanSms.match(
+    /\b(?:at|to|from|by)\s+([A-Za-z0-9][A-Za-z0-9 &._'-]{1,42}?)(?=\s+(?:on|via|ref|upi|avl|for|dated)\b|[.,;\r\n]|$)/i
+  );
+  if (atToFrom && tidy(atToFrom[1])) {
+    return tidy(atToFrom[1]);
+  }
+
+  return "Bank Transaction";
+}
+
+function detectBankAndMode(
+  cleanSms: string,
+  config: UserConfig
+): { bank: string; mode: string } {
+  const lower = cleanSms.toLowerCase();
+
+  // Check enabled Credit Cards / BNPL first
+  for (const facility of config.creditFacilities) {
+    if (!facility.enabled) continue;
+    const kwMatch =
+      facility.smsKeyword &&
+      facility.smsKeyword
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean)
+        .some((kw) => lower.includes(kw));
+    const last4Match =
+      facility.last4 &&
+      new RegExp(`(?:xx|x|\\*|ending|card\\s*)?\\b${escapeRegex(facility.last4)}\\b`, "i").test(
+        cleanSms
+      );
+    const nameMatch = facility.name && lower.includes(facility.name.toLowerCase());
+
+    if (kwMatch || last4Match || nameMatch) {
+      return {
+        bank: facility.name,
+        mode: facility.isBnpl ? "Credit Line" : "Credit Card",
+      };
+    }
+  }
+
+  // Check Salary / Savings Bank vs Spending Bank
+  const matchBank = (name: string, last4: string): boolean => {
+    if (last4 && new RegExp(`(?:xx|x|\\*|a/c\\s*)?${escapeRegex(last4)}\\b`, "i").test(cleanSms)) {
+      return true;
+    }
+    if (name) {
+      const token = name.toLowerCase().split(/\s+/)[0];
+      if (token && lower.includes(token)) return true;
+    }
+    return false;
+  };
+
+  let bank = config.spendingBankName || config.salaryBankName || "Primary Bank";
+  if (matchBank(config.salaryBankName, config.salaryBankLast4)) {
+    bank = config.salaryBankName;
+  } else if (matchBank(config.spendingBankName, config.spendingBankLast4)) {
+    bank = config.spendingBankName;
+  }
+
+  // Determine mode
+  let mode = "Bank Transfer";
+  if (/\bupi\b/i.test(cleanSms)) mode = "UPI";
+  else if (/\bimps\b/i.test(cleanSms)) mode = "IMPS";
+  else if (/\bneft\b/i.test(cleanSms)) mode = "NEFT";
+  else if (/\bdebit card\b|\batm\b/i.test(cleanSms)) mode = "Debit Card";
+  else if (/\bauto[- ]?debit\b|\bnach\b|\bsi\b|\bmandate\b/i.test(cleanSms)) mode = "Auto-Debit";
+  else if (/\bcredit card\b/i.test(cleanSms)) mode = "Credit Card";
+
+  return { bank, mode };
+}
+
+export function parseBankSMSPreview(rawSms: string, config: UserConfig): ParsedSmsResult {
+  const sms = rawSms.trim();
+  const today = getTodayIso(config.timezone);
+
+  const buildSkip = (reason: string): ParsedSmsResult => ({
+    skipped: true,
+    skipReason: reason,
+    date: today,
+    bank: "",
+    type: "Debit",
+    category: "Variable Expenses",
+    merchant: "",
+    amount: 0,
+    mode: "Manual",
+    rawSms: sms,
+    cleanedSms: sms,
+    isSalaryCredit: false,
+  });
+
+  if (!sms) return buildSkip("Empty SMS");
+
+  // Skip OTPs
+  if (/\botp\b|one[- ]time password|verification code|\bpin\b\s+is/i.test(sms)) {
+    return buildSkip("OTP / Verification message skipped");
+  }
+
+  // Skip declined/failed alerts
+  if (/\b(declined|failed|unsuccessful|rejected|insufficient funds|timed out)\b/i.test(sms)) {
+    return buildSkip("Declined / failed transaction alert skipped");
+  }
+
+  // Skip statement / bill due reminders (when not an actual debit/spend)
+  if (
+    /\b(statement|bill due|minimum amount due|total due|payment due|due date|outstanding balance)\b/i.test(
+      sms
+    ) &&
+    !/\b(debited|spent|paid)\b/i.test(sms)
+  ) {
+    return buildSkip("Statement / bill due reminder skipped");
+  }
+
+  // Skip Credit Card payment-received confirmations
+  if (
+    /\b(payment of .* received|thank you for .* payment|received towards your .* card|payment received for .* card)\b/i.test(
+      sms
+    )
+  ) {
+    return buildSkip("Credit card payment confirmation skipped");
+  }
+
+  // Strip footer BEFORE extracting amount or merchant name
+  const cleanSms = stripSmsFooter(sms);
+
+  // Determine Debit vs Credit: check Debit keywords BEFORE Credit keywords
+  // Exception: RD / Account closure proceeds are Credits
+  let type: TransactionType = "Debit";
+  if (/\b(acct closure|account closure|rd closure|rd maturity|maturity proceeds)\b/i.test(cleanSms)) {
+    type = "Credit";
+  } else if (/\b(debited|spent|withdrawn|paid|sent|charged|purchase)\b/i.test(cleanSms)) {
+    type = "Debit";
+  } else if (/\b(credited|received|deposited|refund|reversal|cashback)\b/i.test(cleanSms)) {
+    type = "Credit";
+  }
+
+  // Skip incoming self-transfer credit alerts matching SELF_MOBILE_LAST5
+  const self5 = (config.selfMobileLast5 || "").trim();
+  if (
+    type === "Credit" &&
+    self5 &&
+    new RegExp(escapeRegex(self5)).test(cleanSms) &&
+    /\b(credited|received|upi|imps)\b/i.test(cleanSms)
+  ) {
+    return buildSkip(`Self-transfer credit matching mobile *${self5} skipped`);
+  }
+
+  // Extract amount
+  const amountMatch = cleanSms.match(/(?:INR|Rs\.?|₹)\s*([0-9,]+(?:\.[0-9]{1,2})?)/i);
+  const fallbackAmt = !amountMatch
+    ? cleanSms.match(/\b([0-9,]+(?:\.[0-9]{1,2}))\b/)
+    : null;
+  const rawNum = (amountMatch?.[1] || fallbackAmt?.[1] || "0").replace(/,/g, "");
+  const amount = parseFloat(rawNum) || 0;
+
+  if (amount <= 0) {
+    return buildSkip("Could not detect valid transaction amount");
+  }
+
+  const { bank, mode } = detectBankAndMode(cleanSms, config);
+  const merchant = extractMerchant(cleanSms);
+  const category = categorizeTransaction(merchant, cleanSms, type, bank, mode, config);
+
+  return {
+    skipped: false,
+    date: today,
+    bank,
+    type,
+    category,
+    merchant,
+    amount,
+    mode,
+    rawSms: sms,
+    cleanedSms: cleanSms,
+    isSalaryCredit: category === "Salary" && type === "Credit",
+  };
+}
+
+export interface ManualEntryInput {
+  note: string;
+  amount: number | string;
+  preferredType?: TransactionType | "Card";
+  selectedBank?: string;
+}
+
+export function parseManualEntryPreview(
+  input: ManualEntryInput,
+  config: UserConfig
+): {
+  date: string;
+  bank: string;
+  type: TransactionType;
+  category: TransactionCategory;
+  merchant: string;
+  amount: number;
+  mode: string;
+  isSalaryCredit: boolean;
+} {
+  const rawNote = input.note.trim();
+  const rawAmtStr = String(input.amount).trim();
+  const numericAmount = Math.abs(parseFloat(rawAmtStr.replace(/[^0-9.-]/g, "")) || 0);
+
+  let type: TransactionType = input.preferredType === "Credit" ? "Credit" : "Debit";
+  let cleanNote = rawNote;
+
+  if (/^\+/.test(rawAmtStr) || /^\+/.test(rawNote)) {
+    type = "Credit";
+    cleanNote = cleanNote.replace(/^\+\s*/, "");
+  } else if (/^(credit:|cr:)\s*/i.test(rawNote)) {
+    type = "Credit";
+    cleanNote = cleanNote.replace(/^(credit:|cr:)\s*/i, "");
+  } else if (
+    /\b(salary|refund|cashback|dividend|interest|acct closure|rd closure|rd maturity|reimbursement|received)\b/i.test(
+      rawNote
+    )
+  ) {
+    type = "Credit";
+  }
+
+  let bank = input.selectedBank || config.spendingBankName || config.salaryBankName || "Primary Bank";
+  let mode = "Manual";
+  let isCardBillPayment = false;
+
+  // Check if Card was toggled or note mentions an enabled card/BNPL
+  const lowerNote = cleanNote.toLowerCase();
+  const enabledFacilities = config.creditFacilities.filter((f) => f.enabled);
+
+  if (input.preferredType === "Card" && enabledFacilities.length > 0) {
+    const matched =
+      enabledFacilities.find(
+        (f) =>
+          lowerNote.includes(f.name.toLowerCase()) ||
+          (f.smsKeyword && lowerNote.includes(f.smsKeyword.toLowerCase())) ||
+          (f.last4 && lowerNote.includes(f.last4))
+      ) || enabledFacilities[0];
+    bank = matched.name;
+    mode = matched.isBnpl ? "Credit Line" : "Credit Card";
+  } else {
+    for (const facility of enabledFacilities) {
+      if (
+        lowerNote.includes(facility.name.toLowerCase()) ||
+        (facility.smsKeyword &&
+          facility.smsKeyword
+            .split(",")
+            .some((kw) => kw.trim() && lowerNote.includes(kw.trim().toLowerCase()))) ||
+        (facility.last4 && lowerNote.includes(facility.last4))
+      ) {
+        // Check if it's a card bill payment rather than card spend
+        if (/\b(bill|payment|paid bill|cc bill|repay)\b/i.test(lowerNote)) {
+          bank = config.spendingBankName || config.salaryBankName;
+          mode = "Bank Transfer";
+          isCardBillPayment = true;
+        } else {
+          bank = facility.name;
+          mode = facility.isBnpl ? "Credit Line" : "Credit Card";
+        }
+        break;
+      }
+    }
+  }
+
+  let category = categorizeTransaction(cleanNote, cleanNote, type, bank, mode, config);
+  if (
+    isCardBillPayment ||
+    (type === "Debit" &&
+      mode !== "Credit Card" &&
+      mode !== "Credit Line" &&
+      /\b(card bill|cc bill|credit card payment|pay later bill|bnpl payment)\b/i.test(lowerNote))
+  ) {
+    category = "Internal Transfer";
+  }
+
+  if (category === "Salary" && type === "Credit") {
+    bank = config.salaryBankName || bank;
+    mode = "Bank Transfer";
+  }
+
+  return {
+    date: getTodayIso(config.timezone),
+    bank,
+    type,
+    category,
+    merchant: cleanNote || "Quick Entry",
+    amount: numericAmount,
+    mode,
+    isSalaryCredit: category === "Salary" && type === "Credit",
+  };
+}
