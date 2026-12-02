@@ -27,6 +27,7 @@ export const STARTER_TEMPLATE_SHEET_ID =
   "1nHlvMhPywNiC767yEZy8WD-4e3LhMvNSWiYZccJAewg";
 
 const SESSION_TOKEN_KEY = "paydayflow_oauth_session";
+const LAST_EMAIL_KEY = "paydayflow_last_email";
 const LOCAL_PREFIX = "paydayflow_user_";
 
 export class AppsScriptApiDisabledError extends Error {
@@ -74,6 +75,7 @@ declare global {
           initTokenClient: (config: {
             client_id: string;
             scope: string;
+            hint?: string;
             callback: (resp: {
               access_token?: string;
               expires_in?: number;
@@ -82,7 +84,23 @@ declare global {
             }) => void;
             error_callback?: (err: { type: string; message?: string }) => void;
           }) => {
-            requestAccessToken: (opts?: { prompt?: string }) => void;
+            requestAccessToken: (opts?: { prompt?: string; hint?: string }) => void;
+          };
+          initCodeClient?: (config: {
+            client_id: string;
+            scope: string;
+            ux_mode?: "popup" | "redirect";
+            hint?: string;
+            select_account?: boolean;
+            state?: string;
+            callback: (resp: {
+              code?: string;
+              error?: string;
+              error_description?: string;
+            }) => void;
+            error_callback?: (err: { type: string; message?: string }) => void;
+          }) => {
+            requestCode: () => void;
           };
           revoke?: (token: string, done?: () => void) => void;
         };
@@ -122,24 +140,48 @@ export function getCachedSession(): OAuthSession | null {
     return memoryToken;
   }
   if (typeof window === "undefined") return null;
-  try {
-    const raw = sessionStorage.getItem(SESSION_TOKEN_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as OAuthSession;
-    if (parsed.expiresAt > Date.now() + 30_000) {
-      memoryToken = parsed;
-      return parsed;
+  for (const storage of [sessionStorage, localStorage]) {
+    try {
+      const raw = storage.getItem(SESSION_TOKEN_KEY);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as OAuthSession;
+      if (parsed.expiresAt > Date.now() + 30_000) {
+        memoryToken = parsed;
+        return parsed;
+      }
+    } catch {
+      // ignore corrupted session
     }
-  } catch {
-    // ignore corrupted session
   }
   return null;
+}
+
+export function loadLastUserEmail(): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  try {
+    return localStorage.getItem(LAST_EMAIL_KEY) || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function saveSession(session: OAuthSession): void {
   memoryToken = session;
   if (typeof window !== "undefined") {
-    sessionStorage.setItem(SESSION_TOKEN_KEY, JSON.stringify(session));
+    const serialized = JSON.stringify(session);
+    try {
+      sessionStorage.setItem(SESSION_TOKEN_KEY, serialized);
+    } catch {
+      // ignore sessionStorage errors
+    }
+    try {
+      localStorage.setItem(SESSION_TOKEN_KEY, serialized);
+      if (session.email) {
+        localStorage.setItem(LAST_EMAIL_KEY, session.email);
+      }
+    } catch {
+      // ignore localStorage quota errors
+    }
   }
 }
 
@@ -186,13 +228,22 @@ async function resolveUserIdentity(accessToken: string): Promise<{
   return { userKey: "default_google_user" };
 }
 
+export interface GoogleAuthRequestOptions {
+  silent?: boolean;
+  forceConsent?: boolean;
+  hint?: string;
+}
+
 export async function requestGoogleAccessToken(
   clientId: string,
-  silent = false
+  silentOrOptions: boolean | GoogleAuthRequestOptions = false
 ): Promise<OAuthSession> {
   if (!clientId) {
     throw new Error("Missing NEXT_PUBLIC_GOOGLE_CLIENT_ID in environment configuration.");
   }
+  const opts: GoogleAuthRequestOptions =
+    typeof silentOrOptions === "boolean" ? { silent: silentOrOptions } : silentOrOptions;
+  const hint = opts.hint ?? loadLastUserEmail();
   await loadGsiScript();
 
   return new Promise((resolve, reject) => {
@@ -204,6 +255,7 @@ export async function requestGoogleAccessToken(
     const client = window.google.accounts.oauth2.initTokenClient({
       client_id: clientId,
       scope: GOOGLE_SCOPES,
+      ...(hint ? { hint } : {}),
       callback: async (resp) => {
         if (resp.error || !resp.access_token) {
           reject(new Error(resp.error_description || resp.error || "Google sign-in cancelled"));
@@ -215,8 +267,8 @@ export async function requestGoogleAccessToken(
           accessToken: resp.access_token,
           expiresAt: Date.now() + expiresInSec * 1000,
           userKey: identity.userKey,
-          displayName: identity.displayName,
-          email: identity.email,
+          displayName: identity.displayName || hint,
+          email: identity.email || hint,
         };
         saveSession(session);
         resolve(session);
@@ -226,8 +278,166 @@ export async function requestGoogleAccessToken(
       },
     });
 
-    client.requestAccessToken({ prompt: silent ? "" : "consent" });
+    // Use prompt: "" by default so Google never re-asks permissions once approved.
+    client.requestAccessToken({
+      prompt: opts.forceConsent ? "consent" : "",
+      ...(hint ? { hint } : {}),
+    });
   });
+}
+
+export async function tryRefreshBackendSession(): Promise<{
+  enabled: boolean;
+  session: OAuthSession | null;
+}> {
+  if (typeof window === "undefined") {
+    return { enabled: false, session: null };
+  }
+  try {
+    const resp = await fetch("/api/auth/google/refresh", {
+      method: "POST",
+      credentials: "include",
+    });
+    if (!resp.ok) {
+      return { enabled: false, session: null };
+    }
+    const data = (await resp.json()) as {
+      enabled?: boolean;
+      authenticated?: boolean;
+      accessToken?: string;
+      expiresIn?: number;
+      userKey?: string;
+      email?: string;
+      displayName?: string;
+    };
+    if (!data.enabled) {
+      return { enabled: false, session: null };
+    }
+    if (!data.authenticated || !data.accessToken) {
+      return { enabled: true, session: null };
+    }
+    const session: OAuthSession = {
+      accessToken: data.accessToken,
+      expiresAt: Date.now() + (Number(data.expiresIn) || 3500) * 1000,
+      userKey: data.userKey || "default_google_user",
+      email: data.email,
+      displayName: data.displayName,
+    };
+    saveSession(session);
+    return { enabled: true, session };
+  } catch {
+    return { enabled: false, session: null };
+  }
+}
+
+export async function signInWithGoogleCodePopup(
+  clientId: string,
+  options: { hint?: string } = {}
+): Promise<{ session: OAuthSession; hasRefreshToken: boolean }> {
+  if (!clientId) {
+    throw new Error("Missing NEXT_PUBLIC_GOOGLE_CLIENT_ID in environment configuration.");
+  }
+  await loadGsiScript();
+  const hint = options.hint ?? loadLastUserEmail();
+
+  const code = await new Promise<string>((resolve, reject) => {
+    const oauth2 = window.google?.accounts?.oauth2;
+    if (!oauth2?.initCodeClient) {
+      reject(new Error("Google Identity code client unavailable"));
+      return;
+    }
+    const client = oauth2.initCodeClient({
+      client_id: clientId,
+      scope: GOOGLE_SCOPES,
+      ux_mode: "popup",
+      select_account: !hint,
+      ...(hint ? { hint } : {}),
+      callback: (resp) => {
+        if (resp.error || !resp.code) {
+          reject(new Error(resp.error_description || resp.error || "Google sign-in cancelled"));
+          return;
+        }
+        resolve(resp.code);
+      },
+      error_callback: (err) => {
+        reject(new Error(err.message || err.type || "Google OAuth popup error"));
+      },
+    });
+    client.requestCode();
+  });
+
+  const resp = await fetch("/api/auth/google/exchange", {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code }),
+  });
+
+  const data = (await resp.json()) as {
+    accessToken?: string;
+    expiresIn?: number;
+    userKey?: string;
+    email?: string;
+    displayName?: string;
+    hasRefreshToken?: boolean;
+    error?: string;
+  };
+
+  if (!resp.ok || !data.accessToken) {
+    throw new Error(data.error || "Failed to exchange Google login code");
+  }
+
+  const session: OAuthSession = {
+    accessToken: data.accessToken,
+    expiresAt: Date.now() + (Number(data.expiresIn) || 3500) * 1000,
+    userKey: data.userKey || "default_google_user",
+    email: data.email || hint,
+    displayName: data.displayName || hint,
+  };
+  saveSession(session);
+  return { session, hasRefreshToken: Boolean(data.hasRefreshToken) };
+}
+
+export async function authenticateWithGoogle(
+  clientId: string,
+  options: GoogleAuthRequestOptions = {}
+): Promise<{
+  session: OAuthSession;
+  backendPermanentEnabled: boolean;
+  hasRefreshToken: boolean;
+}> {
+  const refreshed = await tryRefreshBackendSession();
+  if (refreshed.session) {
+    return {
+      session: refreshed.session,
+      backendPermanentEnabled: true,
+      hasRefreshToken: true,
+    };
+  }
+
+  if (!options.silent && refreshed.enabled && window.google?.accounts?.oauth2?.initCodeClient) {
+    try {
+      const exchanged = await signInWithGoogleCodePopup(clientId, { hint: options.hint });
+      return {
+        session: exchanged.session,
+        backendPermanentEnabled: true,
+        hasRefreshToken: exchanged.hasRefreshToken,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : "";
+      if (msg.includes("cancel") || msg.includes("closed")) {
+        throw err;
+      }
+      // Fallback transparently to standard GIS token client (no repeated consent)
+    }
+  }
+
+  const session = await requestGoogleAccessToken(clientId, options);
+  return {
+    session,
+    backendPermanentEnabled: refreshed.enabled,
+    hasRefreshToken: false,
+  };
 }
 
 const LAST_USER_KEY = "paydayflow_last_user_key";
@@ -289,19 +499,23 @@ export function loadSnapshotCache(
 }
 
 export function signOutSessionOnly(): void {
-  const token = memoryToken?.accessToken;
   memoryToken = null;
   if (typeof window === "undefined") return;
 
-  if (token && window.google?.accounts?.oauth2?.revoke) {
-    try {
-      window.google.accounts.oauth2.revoke(token);
-    } catch {
-      // ignore
-    }
+  // Clear local session tokens WITHOUT calling google.accounts.oauth2.revoke()
+  // so the user does not have to re-approve Google Drive/Sheets permissions on next sign-in.
+  sessionStorage.clear();
+  try {
+    localStorage.removeItem(SESSION_TOKEN_KEY);
+    localStorage.removeItem(LAST_USER_KEY);
+  } catch {
+    // ignore storage errors
   }
 
-  sessionStorage.clear();
+  fetch("/api/auth/google/logout", {
+    method: "POST",
+    credentials: "include",
+  }).catch(() => {});
 }
 
 export function clearAllLocalState(): void {

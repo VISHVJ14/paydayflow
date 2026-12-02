@@ -21,17 +21,19 @@ import { WeeklyTab } from "@/components/tiles/WeeklyTab";
 import { OnboardingWizard } from "@/components/wizard/OnboardingWizard";
 import { useFinanceSync } from "@/hooks/useFinanceSync";
 import {
+  authenticateWithGoogle,
   clearAllLocalState,
   discoverExistingWorkspace,
   getCachedSession,
   linkExistingSpreadsheet,
+  loadLastUserEmail,
   loadLastUserKey,
   loadStoredUserBundle,
   OAuthSession,
-  requestGoogleAccessToken,
   saveMetadataToSheet,
   saveStoredUserBundle,
   signOutSessionOnly,
+  tryRefreshBackendSession,
 } from "@/lib/googleApi";
 import {
   DEFAULT_USER_CONFIG,
@@ -121,7 +123,7 @@ export default function PaydayFlowApp() {
       return;
     }
 
-    // Even if 1-hour OAuth token expired or PWA was closed, restore their dashboard immediately
+    // Even if OAuth token expired or PWA was closed, restore their dashboard immediately
     const lastKey = loadLastUserKey();
     if (lastKey) {
       const savedBundle = loadStoredUserBundle(lastKey);
@@ -130,27 +132,81 @@ export default function PaydayFlowApp() {
         setConfig(savedBundle.config);
         setProvisioning(savedBundle.provisioning);
         setShowWizard(false);
-        setNeedsReconnect(true);
 
-        if (GOOGLE_CLIENT_ID) {
-          requestGoogleAccessToken(GOOGLE_CLIENT_ID, true)
-            .then((refreshed) => {
-              setSession(refreshed);
+        (async () => {
+          try {
+            const backend = await tryRefreshBackendSession();
+            if (backend.session) {
+              setSession(backend.session);
               setNeedsReconnect(false);
-            })
-            .catch(() => {
-              // Keep cached dashboard open and show 1-tap Reconnect banner
-            });
-        }
+              return;
+            }
+            if (GOOGLE_CLIENT_ID) {
+              const auth = await authenticateWithGoogle(GOOGLE_CLIENT_ID, {
+                silent: true,
+                hint: loadLastUserEmail(),
+              });
+              setSession(auth.session);
+              setNeedsReconnect(false);
+              return;
+            }
+            setNeedsReconnect(true);
+          } catch {
+            // Keep cached dashboard open and show 1-Tap Live Sync bar
+            setNeedsReconnect(true);
+          }
+        })();
       }
     }
   }, []);
 
+  // Proactively keep the live Google token fresh while the app stays open or returns to foreground
+  useEffect(() => {
+    if (!session || isDemoMode || !GOOGLE_CLIENT_ID) return;
+    let cancelled = false;
+
+    const silentRenew = async () => {
+      try {
+        const res = await authenticateWithGoogle(GOOGLE_CLIENT_ID, {
+          silent: true,
+          hint: session.email || loadLastUserEmail(),
+        });
+        if (!cancelled) {
+          setSession(res.session);
+          setNeedsReconnect(false);
+        }
+      } catch {
+        // Will prompt cleanly only if the token actually expires and user triggers sync
+      }
+    };
+
+    const msUntilRefresh = Math.max(5_000, session.expiresAt - Date.now() - 4 * 60_000);
+    const timer = window.setTimeout(silentRenew, msUntilRefresh);
+
+    const onVisible = () => {
+      if (
+        document.visibilityState === "visible" &&
+        session.expiresAt - Date.now() < 5 * 60_000
+      ) {
+        void silentRenew();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [session, isDemoMode]);
+
   const handleTokenExpired = useCallback(async () => {
     if (!GOOGLE_CLIENT_ID) return;
     try {
-      const refreshed = await requestGoogleAccessToken(GOOGLE_CLIENT_ID, true);
-      setSession(refreshed);
+      const refreshed = await authenticateWithGoogle(GOOGLE_CLIENT_ID, {
+        silent: true,
+        hint: loadLastUserEmail(),
+      });
+      setSession(refreshed.session);
       setNeedsReconnect(false);
     } catch {
       setNeedsReconnect(true);
@@ -168,7 +224,11 @@ export default function PaydayFlowApp() {
 
     setAuthLoading(true);
     try {
-      const nextSession = await requestGoogleAccessToken(GOOGLE_CLIENT_ID, silent);
+      const auth = await authenticateWithGoogle(GOOGLE_CLIENT_ID, {
+        silent,
+        hint: loadLastUserEmail(),
+      });
+      const nextSession = auth.session;
       setSession(nextSession);
       setActiveUserKey(nextSession.userKey);
       setNeedsReconnect(false);
@@ -445,7 +505,11 @@ export default function PaydayFlowApp() {
       }}
       onTouchEnd={() => {
         if (pullOffset > 55) {
-          sync.syncNow();
+          if (!session && !isDemoMode) {
+            void handleGoogleSignIn(false);
+          } else {
+            sync.syncNow();
+          }
         }
         pullStartY.current = null;
         setPullOffset(0);
@@ -456,7 +520,13 @@ export default function PaydayFlowApp() {
         lastSyncedAt={sync.lastSyncedAt}
         isDemoMode={isDemoMode}
         syncError={sync.syncError}
-        onRefresh={() => sync.syncNow()}
+        onRefresh={() => {
+          if (!session && !isDemoMode) {
+            void handleGoogleSignIn(false);
+          } else {
+            sync.syncNow();
+          }
+        }}
         onOpenCoach={() => setCoachOpen(true)}
         onOpenPayday={() => setPaydayOpen(true)}
       />
@@ -474,7 +544,7 @@ export default function PaydayFlowApp() {
         {needsReconnect && !session && !isDemoMode && (
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-400/50 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 dark:bg-amber-950/30 dark:text-amber-200">
             <span>
-              <strong>Google session paused</strong> (1-hour security timeout) — showing your last synced Sheet data.
+              <strong>Showing saved Sheet data</strong> — tap to fetch live updates (no password or re-setup needed).
             </span>
             <button
               type="button"
@@ -482,7 +552,7 @@ export default function PaydayFlowApp() {
               onClick={() => handleGoogleSignIn(false)}
               className="rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-bold text-amber-950 hover:bg-amber-400"
             >
-              {authLoading ? "Reconnecting..." : "Tap to Reconnect Sync"}
+              {authLoading ? "Syncing..." : "1-Tap Live Sync"}
             </button>
           </div>
         )}

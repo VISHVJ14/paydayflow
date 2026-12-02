@@ -83,7 +83,7 @@ export function PaydayModal({ open, onClose, snapshot, config }: PaydayModalProp
                   −{formatCurrency(p.totalRecurringAndDebts, sym)}
                 </span>
               </div>
-              <div className="flex items-center justify-between rounded-xl bg-amber-100/90 px-3 py-2.5 dark:bg-amber-500/20">
+              <div className="flex items-center justify-between rounded-xl border border-amber-300/80 bg-amber-100 px-3 py-2.5 dark:border-amber-500/40 dark:bg-amber-500/20">
                 <span className="font-extrabold text-amber-950 dark:text-amber-200">
                   Final Distributable Fund
                 </span>
