@@ -7,6 +7,10 @@ export function generateAppsScriptManifest(timezone: string): string {
       dependencies: {},
       exceptionLogging: "STACKDRIVER",
       runtimeVersion: "V8",
+      oauthScopes: [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/script.scriptapp",
+      ],
       webapp: {
         executeAs: "USER_DEPLOYING",
         access: "ANYONE_ANONYMOUS",
@@ -36,9 +40,33 @@ export function generateAppsScript(config: UserConfig): string {
     smsKeyword: b.smsKeyword.trim(),
   }));
 
-  const investmentVehicles = config.investmentVehicles.map((v) => ({
+  const investmentVehicles = [
+    ...config.investmentVehicles,
+    ...(config.extraVehicles || []),
+  ].map((v) => ({
     name: v.name.trim(),
     smsKeyword: v.smsKeyword.trim(),
+  }));
+
+  const extraBanks = (config.extraBanks || []).map((b) => ({
+    name: b.name.trim(),
+    last4: b.last4.trim(),
+    debitLast4: (b.debitCardLast4 || "").trim(),
+    smsKeyword: (b.smsKeyword || "").trim(),
+  }));
+
+  const customSmsRules = (config.customSmsRules || []).map((r) => ({
+    keyword: r.keyword.trim(),
+    bank: r.bank.trim(),
+    type: r.type,
+    category: r.category,
+    mode: r.mode,
+  }));
+
+  const customCategories = (config.customCategories || []).map((c) => ({
+    tagName: c.tagName.trim(),
+    sheetCategory: c.sheetCategory,
+    smsKeywords: c.smsKeywords.trim(),
   }));
 
   const appConfigBlock = {
@@ -47,15 +75,20 @@ export function generateAppsScript(config: UserConfig): string {
     CURRENCY_SYMBOL: config.currencySymbol || "₹",
     SALARY_BANK_NAME: config.salaryBankName.trim() || "Salary Bank",
     SALARY_BANK_LAST4: config.salaryBankLast4.trim(),
+    SALARY_BANK_DEBIT_LAST4: (config.salaryBankDebitLast4 || "").trim(),
     SPENDING_BANK_NAME: config.spendingBankName.trim() || "Spending Bank",
     SPENDING_BANK_LAST4: config.spendingBankLast4.trim(),
+    SPENDING_BANK_DEBIT_LAST4: (config.spendingBankDebitLast4 || "").trim(),
     SELF_MOBILE_LAST5: config.selfMobileLast5.trim(),
+    EXTRA_BANKS: extraBanks,
     SALARY_ROLLOVER_DAY: Math.min(31, Math.max(1, Number(config.rolloverDay) || 25)),
     SALARY_SMS_KEYWORD: config.salarySmsKeyword.trim() || "SALARY",
     PASS_THROUGH_WINDOW_DAYS: 2,
     CREDIT_FACILITIES: enabledFacilities,
     RECURRING_BILLS: recurringBills,
     INVESTMENT_VEHICLES: investmentVehicles,
+    CUSTOM_SMS_RULES: customSmsRules,
+    CUSTOM_CATEGORIES: customCategories,
   };
 
   return `/**
@@ -82,15 +115,56 @@ var PROTECTED_MODES = [
 var FOOTER_SPLIT_REGEX = /to dispute|call 1800|to convert this txn|avl lmt|avl bal|available balance|reward points|not you\\?|sms block/i;
 
 function doGet(e) {
+  var sheetName = "";
+  var activeTab = "";
+  var spreadsheetAuthorized = false;
+  var authError = "";
+
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    sheetName = ss.getName();
+    spreadsheetAuthorized = true;
+
+    if (e && e.parameter && e.parameter.setup === "1") {
+      var monthSheet = createMonthlySheet();
+      activeTab = monthSheet ? monthSheet.getName() : "";
+      installMonthlyTrigger();
+    }
+  } catch (err) {
+    authError = err && err.message ? err.message : String(err);
+  }
+
   return ContentService.createTextOutput(
     JSON.stringify({
-      status: "active",
+      status: spreadsheetAuthorized ? "active" : "needs_auth",
       app: "PaydayFlow",
       owner: CONFIG.OWNER_NAME,
       timezone: CONFIG.TIMEZONE,
+      spreadsheetAuthorized: spreadsheetAuthorized,
+      sheetName: sheetName,
+      activeTab: activeTab,
+      error: authError || undefined,
       timestamp: new Date().toISOString()
     })
   ).setMimeType(ContentService.MimeType.JSON);
+}
+
+function installMonthlyTrigger() {
+  try {
+    var triggers = ScriptApp.getProjectTriggers();
+    for (var i = 0; i < triggers.length; i++) {
+      if (triggers[i].getHandlerFunction() === "createMonthlySheet") {
+        return;
+      }
+    }
+    ScriptApp.newTrigger("createMonthlySheet")
+      .timeBased()
+      .onMonthDay(1)
+      .atHour(1)
+      .create();
+  } catch (err) {
+    // Non-fatal if trigger scope not granted yet
+  }
 }
 
 function doPost(e) {
@@ -102,7 +176,26 @@ function doPost(e) {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var now = new Date();
 
-    if (payload.action === "manual_entry" || (!payload.sms && (payload.note || payload.merchant || payload.amount))) {
+    if (payload.action === "ping") {
+      return jsonResponse_({ status: "active", sheet: ss.getName() });
+    }
+
+    if (payload.action === "create_month") {
+      var ensured = createMonthlySheet();
+      return jsonResponse_({ status: "ok", sheet: ensured ? ensured.getName() : "" });
+    }
+
+    var rawSmsCandidate = String(
+      payload.sms || payload.message || payload.body || payload.text || payload.rawSms || payload.msg || ""
+    ).trim();
+
+    if (
+      payload.action === "manual_entry" ||
+      (!rawSmsCandidate && (payload.note || payload.merchant || payload.item || payload.description || payload.amount))
+    ) {
+      if (!payload.note && (payload.item || payload.description)) {
+        payload.note = payload.item || payload.description;
+      }
       var manual = parseManualEntry_(payload, now);
       if (!manual.amount || manual.amount <= 0) {
         return jsonResponse_({ status: "error", message: "Invalid amount for manual_entry" });
@@ -141,7 +234,7 @@ function doPost(e) {
       });
     }
 
-    var smsText = String(payload.sms || payload.message || payload.body || "").trim();
+    var smsText = rawSmsCandidate;
     if (!smsText) {
       return jsonResponse_({ status: "error", message: "Missing sms or manual_entry payload" });
     }
@@ -520,8 +613,39 @@ function parseBankSMS(rawSms, txDate) {
 function categorizeTransaction(merchant, cleanSms, type, bank, mode) {
   var haystack = (merchant + " " + cleanSms).toLowerCase();
 
-  if (type === "Credit" && /\\b(acct closure|account closure|rd closure|rd maturity|maturity proceeds)\\b/i.test(haystack)) {
+  if (type === "Credit" && /\\b(acct closure|account closure|rd closure|rd maturity|fd closure|fd maturity|term deposit maturity|post office maturity|maturity proceeds)\\b/i.test(haystack)) {
     return "RD / SIP / Investments";
+  }
+
+  // User-trained custom SMS rules
+  if (CONFIG.CUSTOM_SMS_RULES) {
+    for (var cr = 0; cr < CONFIG.CUSTOM_SMS_RULES.length; cr++) {
+      var rule = CONFIG.CUSTOM_SMS_RULES[cr];
+      if (!rule.keyword) continue;
+      var rParts = rule.keyword.split(",");
+      for (var rp = 0; rp < rParts.length; rp++) {
+        var rKw = rParts[rp].trim();
+        if (rKw && new RegExp("\\\\b" + escapeRegex_(rKw) + "\\\\b", "i").test(haystack)) {
+          return rule.category;
+        }
+      }
+    }
+  }
+
+  // User-defined custom category tags mapped to Sheet-safe categories
+  if (CONFIG.CUSTOM_CATEGORIES) {
+    for (var cc = 0; cc < CONFIG.CUSTOM_CATEGORIES.length; cc++) {
+      var tag = CONFIG.CUSTOM_CATEGORIES[cc];
+      var tKw = tag.smsKeywords || tag.tagName || "";
+      if (!tKw) continue;
+      var tParts = tKw.split(",");
+      for (var tp = 0; tp < tParts.length; tp++) {
+        var tItem = tParts[tp].trim();
+        if (tItem && new RegExp("\\\\b" + escapeRegex_(tItem) + "\\\\b", "i").test(haystack)) {
+          return tag.sheetCategory;
+        }
+      }
+    }
   }
 
   var isCardSpendMode = mode === "Credit Card" || mode === "Credit Line";
@@ -538,7 +662,7 @@ function categorizeTransaction(merchant, cleanSms, type, bank, mode) {
       : /\\bsalary\\b|\\bpayroll\\b/i;
     if (salaryRe.test(haystack)) return "Salary";
     if (/\\b(refund|cashback|reversal|reversed|reward credit)\\b/i.test(haystack)) return "Refund / Cashback";
-    if (/\\b(dividend|rd|sip|mutual fund|redemption)\\b/i.test(haystack)) return "RD / SIP / Investments";
+    if (/\\b(dividend|rd|fd|fixed deposit|post office|ippb|nsc|kvp|ppf|nps|sgb|sip|mutual fund|redemption)\\b/i.test(haystack)) return "RD / SIP / Investments";
     return "Other Income";
   }
 
@@ -565,7 +689,7 @@ function categorizeTransaction(merchant, cleanSms, type, bank, mode) {
   }
 
   // Strict \\b word boundaries so "OneCard" or "card" never false-match "rd"
-  if (/\\b(rd|recurring deposit|sip|mutual fund|zerodha|groww|kuvera|coin|ppf|nps|epf|etf|sinking fund)\\b/i.test(haystack)) {
+  if (/\\b(rd|recurring deposit|fd|fixed deposit|term deposit|post office|ippb|mis|nsc|kvp|sukanya|ssy|sip|mutual fund|zerodha|groww|kuvera|coin|ppf|nps|epf|etf|sgb|sovereign gold|sinking fund)\\b/i.test(haystack)) {
     return "RD / SIP / Investments";
   }
 
@@ -609,50 +733,94 @@ function categorizeTransaction(merchant, cleanSms, type, bank, mode) {
 function detectBankAndMode_(cleanSms) {
   var lower = cleanSms.toLowerCase();
 
-  for (var i = 0; i < CONFIG.CREDIT_FACILITIES.length; i++) {
-    var fac = CONFIG.CREDIT_FACILITIES[i];
-    var kwMatched = false;
-    if (fac.smsKeyword) {
-      var kws = fac.smsKeyword.split(",");
-      for (var k = 0; k < kws.length; k++) {
-        var kw = kws[k].trim().toLowerCase();
-        if (kw && lower.indexOf(kw) !== -1) {
-          kwMatched = true;
-          break;
+  var allBanks = [
+    { name: CONFIG.SALARY_BANK_NAME, last4: CONFIG.SALARY_BANK_LAST4, debitLast4: CONFIG.SALARY_BANK_DEBIT_LAST4, smsKeyword: "" },
+    { name: CONFIG.SPENDING_BANK_NAME, last4: CONFIG.SPENDING_BANK_LAST4, debitLast4: CONFIG.SPENDING_BANK_DEBIT_LAST4, smsKeyword: "" }
+  ];
+  if (CONFIG.EXTRA_BANKS) {
+    for (var eb = 0; eb < CONFIG.EXTRA_BANKS.length; eb++) {
+      allBanks.push(CONFIG.EXTRA_BANKS[eb]);
+    }
+  }
+
+  var isExplicitDebitCard = /\\b(debit\\s*card|atm\\s*wdl|atm\\s*cash|pos\\s*txn)\\b/i.test(cleanSms);
+  for (var db = 0; db < allBanks.length; db++) {
+    var dLast4 = allBanks[db].debitLast4;
+    if (dLast4 && new RegExp("(?:xx|x|\\\\*|card\\\\s*)?\\\\b" + escapeRegex_(dLast4) + "\\\\b", "i").test(cleanSms)) {
+      return { bank: allBanks[db].name, mode: "Debit Card" };
+    }
+  }
+
+  if (!isExplicitDebitCard) {
+    for (var i = 0; i < CONFIG.CREDIT_FACILITIES.length; i++) {
+      var fac = CONFIG.CREDIT_FACILITIES[i];
+      var kwMatched = false;
+      if (fac.smsKeyword) {
+        var kws = fac.smsKeyword.split(",");
+        for (var k = 0; k < kws.length; k++) {
+          var kw = kws[k].trim().toLowerCase();
+          if (kw && lower.indexOf(kw) !== -1) {
+            kwMatched = true;
+            break;
+          }
         }
       }
-    }
-    var last4Matched = fac.last4 && new RegExp("(?:xx|x|\\\\*|ending|card\\\\s*)?\\\\b" + escapeRegex_(fac.last4) + "\\\\b", "i").test(cleanSms);
-    var nameMatched = fac.name && lower.indexOf(fac.name.toLowerCase()) !== -1;
+      var last4Matched = fac.last4 && new RegExp("(?:xx|x|\\\\*|ending|card\\\\s*)?\\\\b" + escapeRegex_(fac.last4) + "\\\\b", "i").test(cleanSms);
+      var nameMatched = fac.name && lower.indexOf(fac.name.toLowerCase()) !== -1;
 
-    if (kwMatched || last4Matched || nameMatched) {
-      return {
-        bank: fac.name,
-        mode: fac.isBnpl ? "Credit Line" : "Credit Card"
-      };
+      if (kwMatched || last4Matched || nameMatched) {
+        return {
+          bank: fac.name,
+          mode: fac.isBnpl ? "Credit Line" : "Credit Card"
+        };
+      }
+    }
+  }
+
+  if (CONFIG.CUSTOM_SMS_RULES) {
+    for (var cr = 0; cr < CONFIG.CUSTOM_SMS_RULES.length; cr++) {
+      var rule = CONFIG.CUSTOM_SMS_RULES[cr];
+      if (!rule.keyword) continue;
+      var rParts = rule.keyword.split(",");
+      for (var rp = 0; rp < rParts.length; rp++) {
+        var rKw = rParts[rp].trim();
+        if (rKw && new RegExp("\\\\b" + escapeRegex_(rKw) + "\\\\b", "i").test(cleanSms)) {
+          return { bank: rule.bank, mode: isExplicitDebitCard ? "Debit Card" : (rule.mode || "UPI") };
+        }
+      }
     }
   }
 
   var bank = CONFIG.SPENDING_BANK_NAME || CONFIG.SALARY_BANK_NAME || "Primary Bank";
-  if (matchesBank_(cleanSms, CONFIG.SALARY_BANK_NAME, CONFIG.SALARY_BANK_LAST4)) {
-    bank = CONFIG.SALARY_BANK_NAME;
-  } else if (matchesBank_(cleanSms, CONFIG.SPENDING_BANK_NAME, CONFIG.SPENDING_BANK_LAST4)) {
-    bank = CONFIG.SPENDING_BANK_NAME;
+  for (var bi = 0; bi < allBanks.length; bi++) {
+    var bItem = allBanks[bi];
+    if (bItem.name && matchesBank_(cleanSms, bItem.name, bItem.last4, bItem.smsKeyword)) {
+      bank = bItem.name;
+      break;
+    }
   }
 
   var mode = "Bank Transfer";
-  if (/\\bupi\\b/i.test(cleanSms)) mode = "UPI";
+  if (isExplicitDebitCard) mode = "Debit Card";
+  else if (/\\bupi\\b/i.test(cleanSms)) mode = "UPI";
   else if (/\\bimps\\b/i.test(cleanSms)) mode = "IMPS";
   else if (/\\bneft\\b/i.test(cleanSms)) mode = "NEFT";
-  else if (/\\bdebit card\\b|\\batm\\b/i.test(cleanSms)) mode = "Debit Card";
   else if (/\\bauto[- ]?debit\\b|\\bnach\\b|\\bmandate\\b/i.test(cleanSms)) mode = "Auto-Debit";
 
   return { bank: bank, mode: mode };
 }
 
-function matchesBank_(cleanSms, bankName, last4) {
+function matchesBank_(cleanSms, bankName, last4, smsKeyword) {
   if (last4 && new RegExp("(?:xx|x|\\\\*|a/c\\\\s*)?" + escapeRegex_(last4) + "\\\\b", "i").test(cleanSms)) {
     return true;
+  }
+  if (smsKeyword) {
+    var kws = smsKeyword.split(",");
+    var lower = cleanSms.toLowerCase();
+    for (var k = 0; k < kws.length; k++) {
+      var kw = kws[k].trim().toLowerCase();
+      if (kw && lower.indexOf(kw) !== -1) return true;
+    }
   }
   if (bankName) {
     var token = bankName.toLowerCase().split(/\\s+/)[0];
@@ -819,10 +987,16 @@ function escapeRegex_(str) {
 
 function parseRequestPayload_(e) {
   if (e && e.postData && e.postData.contents) {
-    try {
-      return JSON.parse(e.postData.contents);
-    } catch (err) {
-      return e.parameter || {};
+    var raw = String(e.postData.contents).trim();
+    if (raw) {
+      try {
+        return JSON.parse(raw);
+      } catch (err) {
+        if (e.parameter && Object.keys(e.parameter).length > 0) {
+          return e.parameter;
+        }
+        return { sms: raw };
+      }
     }
   }
   return (e && e.parameter) || {};

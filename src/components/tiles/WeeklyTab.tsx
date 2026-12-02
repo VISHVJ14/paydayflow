@@ -34,13 +34,25 @@ export function WeeklyTab({
 }: WeeklyTabProps) {
   const sym = config.currencySymbol || "₹";
   const [search, setSearch] = useState("");
-  const [typeFilter, setTypeFilter] = useState<"All" | "Debit" | "Credit">("All");
+  const [typeFilter, setTypeFilter] = useState<"All" | "Debit" | "Credit" | "Debit Card">("All");
   const [editingTx, setEditingTx] = useState<TransactionRow | null>(null);
+
+  const debitCardSpent = useMemo(
+    () =>
+      snapshot.transactions
+        .filter((t) => t.type === "Debit" && t.mode === "Debit Card")
+        .reduce((s, t) => s + t.amount, 0),
+    [snapshot.transactions]
+  );
 
   const filteredTx = useMemo(() => {
     const q = search.trim().toLowerCase();
     return snapshot.transactions.filter((tx) => {
-      if (typeFilter !== "All" && tx.type !== typeFilter) return false;
+      if (typeFilter === "Debit Card") {
+        if (tx.mode !== "Debit Card") return false;
+      } else if (typeFilter !== "All" && tx.type !== typeFilter) {
+        return false;
+      }
       if (!q) return true;
       return (
         tx.merchant.toLowerCase().includes(q) ||
@@ -184,12 +196,12 @@ export function WeeklyTab({
           <div>
             <h2 className="text-sm font-bold text-[var(--pf-text)]">Recent Transactions</h2>
             <p className="text-xs text-[var(--pf-muted)]">
-              Tap the pencil icon to edit any field, or use the category pill directly
+              Tap pencil to edit any field • Debit Card spend: <strong className="tabular-nums text-[var(--pf-text)]">{formatCurrency(debitCardSpent, sym)}</strong>
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
-            <div className="relative flex-1 sm:w-48">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 sm:w-44">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--pf-muted)]" />
               <input
                 type="text"
@@ -201,7 +213,7 @@ export function WeeklyTab({
             </div>
 
             <div className="inline-flex rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] p-0.5">
-              {(["All", "Debit", "Credit"] as const).map((t) => (
+              {(["All", "Debit", "Credit", "Debit Card"] as const).map((t) => (
                 <button
                   key={t}
                   type="button"
@@ -212,7 +224,7 @@ export function WeeklyTab({
                       : "text-[var(--pf-muted)]"
                   }`}
                 >
-                  {t}
+                  {t === "Debit Card" ? "DC" : t}
                 </button>
               ))}
             </div>

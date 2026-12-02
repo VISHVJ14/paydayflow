@@ -156,4 +156,61 @@ describe("smsParserPreview", () => {
     expect(cardBill.category).toBe("Internal Transfer");
     expect(cardBill.mode).toBe("Bank Transfer");
   });
+
+  it("detects Debit Card spends separately from Credit Cards and supports FD/Post Office deposits & custom rules", () => {
+    const richConfig: UserConfig = {
+      ...TEST_CONFIG,
+      spendingBankDebitLast4: "5511",
+      extraBanks: [
+        { id: "b-3", name: "SBI", last4: "9090", debitCardLast4: "2233", smsKeyword: "State Bank" },
+      ],
+      customSmsRules: [
+        {
+          id: "r-1",
+          sampleSms: "",
+          keyword: "pawcare",
+          bank: "HDFC Bank",
+          type: "Debit",
+          category: "Variable Expenses",
+          mode: "UPI",
+        },
+      ],
+      customCategories: [
+        {
+          id: "c-1",
+          tagName: "Subscriptions",
+          sheetCategory: "Entertainment",
+          smsKeywords: "icloud,chatgpt",
+        },
+      ],
+    };
+
+    const dc = parseBankSMSPreview(
+      "Rs.850.00 spent using HDFC Bank Debit Card XX5511 at Shell Petrol on 01-12-26.",
+      richConfig
+    );
+    expect(dc.bank).toBe("HDFC Bank");
+    expect(dc.mode).toBe("Debit Card");
+    expect(dc.category).toBe("Transport & Fuel");
+
+    const sbi = parseBankSMSPreview(
+      "Rs.2,500.00 debited from State Bank A/c XX9090 via UPI/P2M/998877665544/Post Office NSC.",
+      richConfig
+    );
+    expect(sbi.bank).toBe("SBI");
+    expect(sbi.category).toBe("RD / SIP / Investments");
+
+    const fdMat = parseBankSMSPreview(
+      "HDFC Bank A/c XX4321 credited with INR 1,05,000.00 Info: FD Maturity Proceeds.",
+      richConfig
+    );
+    expect(fdMat.type).toBe("Credit");
+    expect(fdMat.category).toBe("RD / SIP / Investments");
+
+    const customCat = parseBankSMSPreview(
+      "Rs.199.00 debited from HDFC Bank A/c XX4321 via UPI/P2M/112233445566/iCloud Storage.",
+      richConfig
+    );
+    expect(customCat.category).toBe("Entertainment");
+  });
 });

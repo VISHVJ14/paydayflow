@@ -53,12 +53,44 @@ export function categorizeTransaction(
 ): TransactionCategory {
   const haystack = `${merchant} ${cleanSms}`.toLowerCase();
 
-  // 1. Account / RD closure credits -> RD / SIP / Investments
+  // 1. Account / RD / FD / Post Office maturity or closure credits -> RD / SIP / Investments
   if (
     type === "Credit" &&
-    /\b(acct closure|account closure|rd closure|rd maturity|maturity proceeds)\b/i.test(haystack)
+    /\b(acct closure|account closure|rd closure|rd maturity|fd closure|fd maturity|term deposit maturity|post office maturity|maturity proceeds)\b/i.test(
+      haystack
+    )
   ) {
     return "RD / SIP / Investments";
+  }
+
+  // 1b. User-trained custom SMS rules (highest priority after explicit closures)
+  for (const rule of config.customSmsRules || []) {
+    const kw = (rule.keyword || "").trim();
+    if (!kw) continue;
+    const parts = kw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      if (new RegExp(`\\b${escapeRegex(part)}\\b`, "i").test(haystack)) {
+        return rule.category;
+      }
+    }
+  }
+
+  // 1c. User-defined custom category tags mapped to Sheet-safe categories
+  for (const tag of config.customCategories || []) {
+    const kws = (tag.smsKeywords || tag.tagName || "").trim();
+    if (!kws) continue;
+    const parts = kws
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      if (new RegExp(`\\b${escapeRegex(part)}\\b`, "i").test(haystack)) {
+        return tag.sheetCategory;
+      }
+    }
   }
 
   // 2. Credit Card / BNPL bill payments (when paid from a bank account, not spent on the card)
@@ -85,7 +117,7 @@ export function categorizeTransaction(
     if (/\b(refund|cashback|reversal|reversed|reward credit)\b/i.test(haystack)) {
       return "Refund / Cashback";
     }
-    if (/\b(dividend|rd\b|sip\b|mutual fund|redemption)\b/i.test(haystack)) {
+    if (/\b(dividend|rd\b|fd\b|fixed deposit|post office|ippb|nsc|kvp|ppf|nps|sgb|sip\b|mutual fund|redemption)\b/i.test(haystack)) {
       return "RD / SIP / Investments";
     }
     return "Other Income";
@@ -98,8 +130,12 @@ export function categorizeTransaction(
     return "RD / SIP / Investments";
   }
 
-  // 5. User-configured investment vehicle keywords (strict word boundaries)
-  for (const vehicle of config.investmentVehicles) {
+  // 5. User-configured investment vehicle keywords (primary 3 + extra FD/Post Office/SIP vehicles)
+  const allVehicles = [
+    ...config.investmentVehicles,
+    ...(config.extraVehicles || []),
+  ];
+  for (const vehicle of allVehicles) {
     const kw = (vehicle.smsKeyword || vehicle.name || "").trim();
     if (!kw) continue;
     const parts = kw
@@ -114,9 +150,9 @@ export function categorizeTransaction(
     }
   }
 
-  // Generic investment keywords with strict \b word boundaries so "OneCard" / "card" never match "rd"
+  // Generic investment / FD / Post Office keywords with strict \b word boundaries so "OneCard" / "card" never match "rd"
   if (
-    /\b(rd|recurring deposit|sip|mutual fund|zerodha|groww|kuvera|coin|ppf|nps|epf|etf|sinking fund)\b/i.test(
+    /\b(rd|recurring deposit|fd|fixed deposit|term deposit|post office|ippb|mis|nsc|kvp|sukanya|ssy|sip|mutual fund|zerodha|groww|kuvera|coin|ppf|nps|epf|etf|sgb|sovereign gold|sinking fund)\b/i.test(
       haystack
     )
   ) {
@@ -245,35 +281,97 @@ function detectBankAndMode(
 ): { bank: string; mode: string } {
   const lower = cleanSms.toLowerCase();
 
-  // Check enabled Credit Cards / BNPL first
-  for (const facility of config.creditFacilities) {
-    if (!facility.enabled) continue;
-    const kwMatch =
-      facility.smsKeyword &&
-      facility.smsKeyword
-        .split(",")
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean)
-        .some((kw) => lower.includes(kw));
-    const last4Match =
-      facility.last4 &&
-      new RegExp(`(?:xx|x|\\*|ending|card\\s*)?\\b${escapeRegex(facility.last4)}\\b`, "i").test(
-        cleanSms
-      );
-    const nameMatch = facility.name && lower.includes(facility.name.toLowerCase());
+  const matchLast4 = (last4?: string): boolean =>
+    Boolean(
+      last4 &&
+        new RegExp(`(?:xx|x|\\*|a/c\\s*|card\\s*)?\\b${escapeRegex(last4)}\\b`, "i").test(cleanSms)
+    );
 
-    if (kwMatch || last4Match || nameMatch) {
-      return {
-        bank: facility.name,
-        mode: facility.isBnpl ? "Credit Line" : "Credit Card",
-      };
+  // 1. Check explicit Debit Card spend (by Debit Card last4 or explicit "debit card" phrase)
+  const isExplicitDebitCard = /\b(debit\s*card|atm\s*wdl|atm\s*cash|pos\s*txn)\b/i.test(cleanSms);
+  const allBanks: { name: string; last4?: string; debitLast4?: string; smsKeyword?: string }[] = [
+    {
+      name: config.salaryBankName,
+      last4: config.salaryBankLast4,
+      debitLast4: config.salaryBankDebitLast4,
+    },
+    {
+      name: config.spendingBankName,
+      last4: config.spendingBankLast4,
+      debitLast4: config.spendingBankDebitLast4,
+    },
+    ...(config.extraBanks || []).map((b) => ({
+      name: b.name,
+      last4: b.last4,
+      debitLast4: b.debitCardLast4,
+      smsKeyword: b.smsKeyword,
+    })),
+  ];
+
+  for (const b of allBanks) {
+    if (b.name && matchLast4(b.debitLast4)) {
+      return { bank: b.name, mode: "Debit Card" };
     }
   }
 
-  // Check Salary / Savings Bank vs Spending Bank
-  const matchBank = (name: string, last4: string): boolean => {
-    if (last4 && new RegExp(`(?:xx|x|\\*|a/c\\s*)?${escapeRegex(last4)}\\b`, "i").test(cleanSms)) {
-      return true;
+  // 2. Check enabled Credit Cards / BNPL (unless explicitly a Debit Card SMS)
+  if (!isExplicitDebitCard) {
+    for (const facility of config.creditFacilities) {
+      if (!facility.enabled) continue;
+      const kwMatch =
+        facility.smsKeyword &&
+        facility.smsKeyword
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean)
+          .some((kw) => lower.includes(kw));
+      const last4Match =
+        facility.last4 &&
+        new RegExp(`(?:xx|x|\\*|ending|card\\s*)?\\b${escapeRegex(facility.last4)}\\b`, "i").test(
+          cleanSms
+        );
+      const nameMatch = facility.name && lower.includes(facility.name.toLowerCase());
+
+      if (kwMatch || last4Match || nameMatch) {
+        return {
+          bank: facility.name,
+          mode: facility.isBnpl ? "Credit Line" : "Credit Card",
+        };
+      }
+    }
+  }
+
+  // 3. Check user-trained custom SMS rules (preserving explicit Debit Card if detected)
+  for (const rule of config.customSmsRules || []) {
+    const kw = (rule.keyword || "").trim();
+    if (!kw) continue;
+    const parts = kw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      if (new RegExp(`\\b${escapeRegex(part)}\\b`, "i").test(cleanSms)) {
+        return {
+          bank: rule.bank,
+          mode: isExplicitDebitCard ? "Debit Card" : rule.mode || "UPI",
+        };
+      }
+    }
+  }
+
+  // 3. Check Salary Bank, Spending Bank & Extra Banks (comma-separated aliases supported)
+  const matchBank = (
+    name: string,
+    last4?: string,
+    smsKeyword?: string
+  ): boolean => {
+    if (matchLast4(last4)) return true;
+    if (smsKeyword) {
+      const kws = smsKeyword
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      if (kws.some((kw) => lower.includes(kw))) return true;
     }
     if (name) {
       const token = name.toLowerCase().split(/\s+/)[0];
@@ -283,18 +381,19 @@ function detectBankAndMode(
   };
 
   let bank = config.spendingBankName || config.salaryBankName || "Primary Bank";
-  if (matchBank(config.salaryBankName, config.salaryBankLast4)) {
-    bank = config.salaryBankName;
-  } else if (matchBank(config.spendingBankName, config.spendingBankLast4)) {
-    bank = config.spendingBankName;
+  for (const b of allBanks) {
+    if (b.name && matchBank(b.name, b.last4, b.smsKeyword)) {
+      bank = b.name;
+      break;
+    }
   }
 
   // Determine mode
   let mode = "Bank Transfer";
-  if (/\bupi\b/i.test(cleanSms)) mode = "UPI";
+  if (isExplicitDebitCard) mode = "Debit Card";
+  else if (/\bupi\b/i.test(cleanSms)) mode = "UPI";
   else if (/\bimps\b/i.test(cleanSms)) mode = "IMPS";
   else if (/\bneft\b/i.test(cleanSms)) mode = "NEFT";
-  else if (/\bdebit card\b|\batm\b/i.test(cleanSms)) mode = "Debit Card";
   else if (/\bauto[- ]?debit\b|\bnach\b|\bsi\b|\bmandate\b/i.test(cleanSms)) mode = "Auto-Debit";
   else if (/\bcredit card\b/i.test(cleanSms)) mode = "Credit Card";
 

@@ -15,10 +15,13 @@ import {
   FlaskConical,
   Link2,
   Loader2,
+  Plus,
+  RefreshCw,
   Rocket,
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Trash2,
   Wifi,
 } from "lucide-react";
 import {
@@ -31,10 +34,20 @@ import {
   saveMetadataToSheet,
   syncConfigToExistingSheet,
   TemplateCopyRestrictedError,
+  testWebhookConnection,
+  WebhookTestResult,
 } from "@/lib/googleApi";
 import { generateAppsScript } from "@/lib/appsScriptGenerator";
 import { parseBankSMSPreview } from "@/lib/smsParserPreview";
-import { ProvisioningState, UserConfig } from "@/types/finance";
+import {
+  ALL_CATEGORIES,
+  DepositVehicleType,
+  PAYMENT_MODES,
+  ProvisioningState,
+  TransactionCategory,
+  TransactionType,
+  UserConfig,
+} from "@/types/finance";
 
 interface OnboardingWizardProps {
   initialConfig: UserConfig;
@@ -62,6 +75,10 @@ const SAMPLE_SMS_LIST = [
     text: "Rs.1,200.00 credited to Federal Bank A/c XX1122 on 01-12-26 via UPI/P2A/433120987777/Rahul Refund. Avl Bal Rs.45,000.00.",
   },
   {
+    label: "Debit Card",
+    text: "Rs.850.00 spent using HDFC Bank Debit Card XX5511 at Shell Petrol on 01-12-26. Avl Bal Rs.31,550.00.",
+  },
+  {
     label: "Credit Card",
     text: "INR 1,280.00 spent on HDFC Credit Card XX8899 at Zepto on 01-12-26. To dispute call 1800123456. Avl Lmt INR 85,720.",
   },
@@ -69,6 +86,15 @@ const SAMPLE_SMS_LIST = [
     label: "Salary Credit",
     text: "Federal Bank A/c XX1122 credited with INR 1,15,000.00 on 25-11-26 Info: NEFT SALARY NOV. Avl Bal INR 1,33,450.00.",
   },
+];
+
+const DEPOSIT_TYPES: DepositVehicleType[] = [
+  "RD",
+  "FD",
+  "Post Office",
+  "SIP",
+  "PPF / NPS",
+  "Other",
 ];
 
 type ProvisionStepKey = "copy" | "patch" | "compile" | "deploy" | "done";
@@ -103,6 +129,15 @@ export function OnboardingWizard({
   const [copiedWebhook, setCopiedWebhook] = useState(false);
   const [copiedKeyword, setCopiedKeyword] = useState<string | null>(null);
   const [pingStatus, setPingStatus] = useState<"idle" | "testing" | "ok" | "error">("idle");
+  const [pingDetails, setPingDetails] = useState<WebhookTestResult | null>(null);
+  const [ruleKeywordDraft, setRuleKeywordDraft] = useState("");
+  const [ruleBankDraft, setRuleBankDraft] = useState("");
+  const [ruleTypeDraft, setRuleTypeDraft] = useState<TransactionType>("Debit");
+  const [ruleModeDraft, setRuleModeDraft] = useState("UPI");
+  const [ruleCategoryDraft, setRuleCategoryDraft] = useState<TransactionCategory>("Variable Expenses");
+  const [newTagName, setNewTagName] = useState("");
+  const [newTagCategory, setNewTagCategory] = useState<TransactionCategory>("Variable Expenses");
+  const [newTagKeywords, setNewTagKeywords] = useState("");
   const [templateCopyFallback, setTemplateCopyFallback] = useState<string | null>(null);
   const [pastedCopiedSheet, setPastedCopiedSheet] = useState("");
 
@@ -292,28 +327,14 @@ export function OnboardingWizard({
     if (!url) return;
     if (isDemoMode) {
       setPingStatus("ok");
+      setPingDetails({ ok: true, sheetName: "Demo Financial Manager", activeTab: "Dec 2026" });
       return;
     }
     setPingStatus("testing");
-    try {
-      const resp = await fetch(url, { method: "GET" });
-      if (resp.ok) {
-        const data = (await resp.json()) as { status?: string };
-        if (data.status === "active") {
-          setPingStatus("ok");
-          return;
-        }
-      }
-      setPingStatus("error");
-    } catch {
-      // Apps Script redirects sometimes block CORS in strict browsers even when live; try no-cors probe
-      try {
-        await fetch(url, { method: "GET", mode: "no-cors" });
-        setPingStatus("ok");
-      } catch {
-        setPingStatus("error");
-      }
-    }
+    setPingDetails(null);
+    const result = await testWebhookConnection(url);
+    setPingDetails(result);
+    setPingStatus(result.ok ? "ok" : "error");
   };
 
   const updateFacility = (idx: number, patch: Partial<UserConfig["creditFacilities"][0]>) => {
@@ -521,6 +542,23 @@ export function OnboardingWizard({
                     className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3 py-2 text-sm tabular-nums text-[var(--pf-text)]"
                   />
                 </div>
+                <div>
+                  <label className="text-[11px] font-semibold text-[var(--pf-muted)]">
+                    Salary Bank Debit Card Last 4 (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={4}
+                    value={config.salaryBankDebitLast4 || ""}
+                    onChange={(e) =>
+                      setConfig({ ...config, salaryBankDebitLast4: e.target.value })
+                    }
+                    placeholder="e.g. 7788"
+                    className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3 py-2 text-xs tabular-nums text-[var(--pf-text)]"
+                  />
+                </div>
+
+                <div className="sm:col-span-2 border-t border-[var(--pf-border)] pt-2" />
 
                 <div>
                   <label className="text-xs font-bold text-[var(--pf-text)]">
@@ -547,6 +585,118 @@ export function OnboardingWizard({
                     className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3 py-2 text-sm tabular-nums text-[var(--pf-text)]"
                   />
                 </div>
+                <div className="sm:col-span-2">
+                  <label className="text-[11px] font-semibold text-[var(--pf-muted)]">
+                    Spending Bank Debit Card Last 4 (Tracks Debit Card spends separately)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={4}
+                    value={config.spendingBankDebitLast4 || ""}
+                    onChange={(e) =>
+                      setConfig({ ...config, spendingBankDebitLast4: e.target.value })
+                    }
+                    placeholder="e.g. 5511 (optional)"
+                    className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3 py-2 text-xs tabular-nums text-[var(--pf-text)]"
+                  />
+                </div>
+              </div>
+
+              {/* Extra Banks (Multi-Bank Support) */}
+              <div className="space-y-2 rounded-2xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] p-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-[var(--pf-text)]">
+                    Additional Bank Accounts & Debit Cards ({(config.extraBanks || []).length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setConfig({
+                        ...config,
+                        extraBanks: [
+                          ...(config.extraBanks || []),
+                          {
+                            id: `bank-${Date.now()}`,
+                            name: "",
+                            last4: "",
+                            debitCardLast4: "",
+                            smsKeyword: "",
+                          },
+                        ],
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1 text-[11px] font-bold text-emerald-600"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>Add Bank</span>
+                  </button>
+                </div>
+
+                {(config.extraBanks || []).map((eb, idx) => (
+                  <div
+                    key={eb.id}
+                    className="grid grid-cols-2 gap-2 rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] p-2.5 sm:grid-cols-5"
+                  >
+                    <input
+                      type="text"
+                      value={eb.name}
+                      onChange={(e) => {
+                        const next = [...(config.extraBanks || [])];
+                        next[idx] = { ...next[idx], name: e.target.value };
+                        setConfig({ ...config, extraBanks: next });
+                      }}
+                      placeholder="Bank Name"
+                      className="col-span-2 rounded-lg border border-[var(--pf-border)] px-2 py-1 text-xs sm:col-span-1"
+                    />
+                    <input
+                      type="text"
+                      maxLength={4}
+                      value={eb.last4}
+                      onChange={(e) => {
+                        const next = [...(config.extraBanks || [])];
+                        next[idx] = { ...next[idx], last4: e.target.value };
+                        setConfig({ ...config, extraBanks: next });
+                      }}
+                      placeholder="A/c Last 4"
+                      className="rounded-lg border border-[var(--pf-border)] px-2 py-1 text-xs tabular-nums"
+                    />
+                    <input
+                      type="text"
+                      maxLength={4}
+                      value={eb.debitCardLast4 || ""}
+                      onChange={(e) => {
+                        const next = [...(config.extraBanks || [])];
+                        next[idx] = { ...next[idx], debitCardLast4: e.target.value };
+                        setConfig({ ...config, extraBanks: next });
+                      }}
+                      placeholder="Debit Card 4"
+                      className="rounded-lg border border-[var(--pf-border)] px-2 py-1 text-xs tabular-nums"
+                    />
+                    <input
+                      type="text"
+                      value={eb.smsKeyword || ""}
+                      onChange={(e) => {
+                        const next = [...(config.extraBanks || [])];
+                        next[idx] = { ...next[idx], smsKeyword: e.target.value };
+                        setConfig({ ...config, extraBanks: next });
+                      }}
+                      placeholder="SMS aliases"
+                      className="rounded-lg border border-[var(--pf-border)] px-2 py-1 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfig({
+                          ...config,
+                          extraBanks: (config.extraBanks || []).filter((_, i) => i !== idx),
+                        })
+                      }
+                      className="inline-flex items-center justify-center rounded-lg bg-red-500/10 text-red-500"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
               </div>
 
               <div>
@@ -745,33 +895,164 @@ export function OnboardingWizard({
                     Skipped: {parsedPreview.skipReason}
                   </div>
                 ) : (
-                  <div className="mt-2.5 grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
-                    <div className="rounded-xl bg-[var(--pf-surface)] p-2">
-                      <span className="text-[10px] text-[var(--pf-muted)]">Bank</span>
-                      <p className="truncate font-bold">{parsedPreview.bank}</p>
+                  <div className="mt-2.5 space-y-3">
+                    <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+                      <div className="rounded-xl bg-[var(--pf-surface)] p-2">
+                        <span className="text-[10px] text-[var(--pf-muted)]">Bank</span>
+                        <p className="truncate font-bold">{parsedPreview.bank}</p>
+                      </div>
+                      <div className="rounded-xl bg-[var(--pf-surface)] p-2">
+                        <span className="text-[10px] text-[var(--pf-muted)]">Type & Mode</span>
+                        <p className="truncate font-bold">
+                          {parsedPreview.type} • {parsedPreview.mode}
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-[var(--pf-surface)] p-2">
+                        <span className="text-[10px] text-[var(--pf-muted)]">Amount</span>
+                        <p className="font-extrabold tabular-nums text-emerald-600">
+                          {config.currencySymbol}
+                          {parsedPreview.amount.toLocaleString("en-IN")}
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-[var(--pf-surface)] p-2">
+                        <span className="text-[10px] text-[var(--pf-muted)]">Merchant</span>
+                        <p className="truncate font-bold">{parsedPreview.merchant}</p>
+                      </div>
+                      <div className="col-span-2 rounded-xl bg-[var(--pf-surface)] p-2">
+                        <span className="text-[10px] text-[var(--pf-muted)]">Category</span>
+                        <p className="truncate font-bold text-emerald-600 dark:text-emerald-400">
+                          {parsedPreview.category}
+                        </p>
+                      </div>
                     </div>
-                    <div className="rounded-xl bg-[var(--pf-surface)] p-2">
-                      <span className="text-[10px] text-[var(--pf-muted)]">Type & Mode</span>
-                      <p className="truncate font-bold">
-                        {parsedPreview.type} • {parsedPreview.mode}
+
+                    {/* Multi-Bank / Multi-Card Custom SMS Rule Trainer */}
+                    <div className="rounded-xl border border-emerald-500/25 bg-[var(--pf-surface)] p-3">
+                      <p className="text-[11px] font-bold text-[var(--pf-text)]">
+                        Want to teach Code.gs this SMS pattern for a specific bank, card, or category?
                       </p>
+                      <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-5">
+                        <input
+                          type="text"
+                          value={ruleKeywordDraft}
+                          onChange={(e) => setRuleKeywordDraft(e.target.value)}
+                          placeholder={`Keyword (e.g. ${parsedPreview.merchant})`}
+                          className="col-span-2 rounded-lg border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-2.5 py-1.5 text-xs sm:col-span-2"
+                        />
+                        <input
+                          type="text"
+                          value={ruleBankDraft}
+                          onChange={(e) => setRuleBankDraft(e.target.value)}
+                          placeholder={`Bank (${parsedPreview.bank})`}
+                          className="rounded-lg border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-2.5 py-1.5 text-xs"
+                        />
+                        <select
+                          value={ruleModeDraft}
+                          onChange={(e) => setRuleModeDraft(e.target.value)}
+                          className="rounded-lg border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-2 py-1.5 text-xs"
+                        >
+                          {PAYMENT_MODES.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={ruleCategoryDraft}
+                          onChange={(e) =>
+                            setRuleCategoryDraft(e.target.value as TransactionCategory)
+                          }
+                          className="rounded-lg border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-2 py-1.5 text-xs"
+                        >
+                          {ALL_CATEGORIES.map((c) => (
+                            <option key={c} value={c}>
+                              {c}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-[11px]">
+                          <span className="font-semibold text-[var(--pf-muted)]">Type:</span>
+                          {(["Debit", "Credit"] as const).map((t) => (
+                            <button
+                              key={t}
+                              type="button"
+                              onClick={() => setRuleTypeDraft(t)}
+                              className={`rounded-lg px-2 py-0.5 font-bold ${
+                                ruleTypeDraft === t
+                                  ? "bg-emerald-600 text-white"
+                                  : "bg-[var(--pf-subtle)] text-[var(--pf-muted)]"
+                              }`}
+                            >
+                              {t}
+                            </button>
+                          ))}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const kw = (ruleKeywordDraft || parsedPreview.merchant || "").trim();
+                            if (!kw) return;
+                            const nextRule = {
+                              id: `rule-${Date.now()}`,
+                              sampleSms,
+                              keyword: kw,
+                              bank: (ruleBankDraft || parsedPreview.bank).trim(),
+                              type: ruleTypeDraft,
+                              category: ruleCategoryDraft,
+                              mode: ruleModeDraft,
+                            };
+                            setConfig({
+                              ...config,
+                              customSmsRules: [...(config.customSmsRules || []), nextRule],
+                            });
+                            setRuleKeywordDraft("");
+                            setRuleBankDraft("");
+                          }}
+                          className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-500"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          <span>Save SMS Rule to Code.gs</span>
+                        </button>
+                      </div>
                     </div>
-                    <div className="rounded-xl bg-[var(--pf-surface)] p-2">
-                      <span className="text-[10px] text-[var(--pf-muted)]">Amount</span>
-                      <p className="font-extrabold tabular-nums text-emerald-600">
-                        {config.currencySymbol}
-                        {parsedPreview.amount.toLocaleString("en-IN")}
-                      </p>
-                    </div>
-                    <div className="rounded-xl bg-[var(--pf-surface)] p-2">
-                      <span className="text-[10px] text-[var(--pf-muted)]">Merchant</span>
-                      <p className="truncate font-bold">{parsedPreview.merchant}</p>
-                    </div>
-                    <div className="col-span-2 rounded-xl bg-[var(--pf-surface)] p-2">
-                      <span className="text-[10px] text-[var(--pf-muted)]">Category</span>
-                      <p className="truncate font-bold text-emerald-600 dark:text-emerald-400">
-                        {parsedPreview.category}
-                      </p>
+                  </div>
+                )}
+
+                {(config.customSmsRules || []).length > 0 && (
+                  <div className="mt-3 space-y-1.5">
+                    <span className="text-[11px] font-bold text-[var(--pf-text)]">
+                      Saved Custom SMS Rules ({(config.customSmsRules || []).length})
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(config.customSmsRules || []).map((r) => (
+                        <span
+                          key={r.id}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1 text-[11px]"
+                        >
+                          <span className="font-bold">{r.keyword}</span>
+                          <span className="text-[var(--pf-muted)]">
+                            → {r.bank} • {r.mode} • {r.category}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfig({
+                                ...config,
+                                customSmsRules: (config.customSmsRules || []).filter(
+                                  (item) => item.id !== r.id
+                                ),
+                              })
+                            }
+                            className="text-red-500"
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
                     </div>
                   </div>
                 )}
@@ -823,23 +1104,66 @@ export function OnboardingWizard({
                 </div>
               </div>
 
-              {/* 3 Investment Vehicles & Opening Corpus */}
+              {/* Investment Vehicles (RDs, FDs, Post Office, SIPs, PPF) */}
               <div>
-                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[var(--pf-muted)]">
-                  3 Investment Vehicles & Opening Corpus Seed (_MasterData!BS4:BV6)
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-[var(--pf-muted)]">
+                    Deposits & Investments (RD, FD, Post Office, SIP, PPF)
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setConfig({
+                        ...config,
+                        extraVehicles: [
+                          ...(config.extraVehicles || []),
+                          {
+                            id: `inv-extra-${Date.now()}`,
+                            name: "Post Office / FD",
+                            vehicleType: "FD",
+                            openingCorpus: 0,
+                            smsKeyword: "FD,Fixed Deposit,Post Office",
+                            targetAmount: 0,
+                          },
+                        ],
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-2.5 py-1 text-[11px] font-bold text-emerald-600"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>Add FD / Post Office / SIP</span>
+                  </button>
+                </div>
+
                 <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
                   {config.investmentVehicles.map((v, idx) => (
                     <div
                       key={v.id}
                       className="space-y-1.5 rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] p-3"
                     >
-                      <input
-                        type="text"
-                        value={v.name}
-                        onChange={(e) => updateVehicle(idx, { name: e.target.value })}
-                        className="w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2 py-1 text-xs font-bold text-[var(--pf-text)]"
-                      />
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          value={v.vehicleType || "RD"}
+                          onChange={(e) =>
+                            updateVehicle(idx, {
+                              vehicleType: e.target.value as DepositVehicleType,
+                            })
+                          }
+                          className="rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-1.5 py-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-400"
+                        >
+                          {DEPOSIT_TYPES.map((dt) => (
+                            <option key={dt} value={dt}>
+                              {dt}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={v.name}
+                          onChange={(e) => updateVehicle(idx, { name: e.target.value })}
+                          className="w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2 py-1 text-xs font-bold text-[var(--pf-text)]"
+                        />
+                      </div>
                       <input
                         type="number"
                         min={0}
@@ -882,6 +1206,175 @@ export function OnboardingWizard({
                     </div>
                   ))}
                 </div>
+
+                {/* Extra FD / Post Office / PPF Deposits */}
+                {(config.extraVehicles || []).length > 0 && (
+                  <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    {(config.extraVehicles || []).map((ev, eIdx) => (
+                      <div
+                        key={ev.id}
+                        className="space-y-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3"
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <select
+                            value={ev.vehicleType || "FD"}
+                            onChange={(e) => {
+                              const next = [...(config.extraVehicles || [])];
+                              next[eIdx] = {
+                                ...next[eIdx],
+                                vehicleType: e.target.value as DepositVehicleType,
+                              };
+                              setConfig({ ...config, extraVehicles: next });
+                            }}
+                            className="rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-1.5 py-1 text-[10px] font-bold text-emerald-700"
+                          >
+                            {DEPOSIT_TYPES.map((dt) => (
+                              <option key={dt} value={dt}>
+                                {dt}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfig({
+                                ...config,
+                                extraVehicles: (config.extraVehicles || []).filter(
+                                  (_, i) => i !== eIdx
+                                ),
+                              })
+                            }
+                            className="text-red-500"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          value={ev.name}
+                          onChange={(e) => {
+                            const next = [...(config.extraVehicles || [])];
+                            next[eIdx] = { ...next[eIdx], name: e.target.value };
+                            setConfig({ ...config, extraVehicles: next });
+                          }}
+                          placeholder="Deposit Name"
+                          className="w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2 py-1 text-xs font-bold"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          value={ev.openingCorpus}
+                          onChange={(e) => {
+                            const next = [...(config.extraVehicles || [])];
+                            next[eIdx] = {
+                              ...next[eIdx],
+                              openingCorpus: Number(e.target.value) || 0,
+                            };
+                            setConfig({ ...config, extraVehicles: next });
+                          }}
+                          placeholder="Current Balance"
+                          className="w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2 py-1 text-xs tabular-nums"
+                        />
+                        <input
+                          type="text"
+                          value={ev.smsKeyword}
+                          onChange={(e) => {
+                            const next = [...(config.extraVehicles || [])];
+                            next[eIdx] = { ...next[eIdx], smsKeyword: e.target.value };
+                            setConfig({ ...config, extraVehicles: next });
+                          }}
+                          placeholder="SMS keywords (comma-sep)"
+                          className="w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2 py-1 text-[11px]"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Custom Category Tags (Sheet-safe mapping) */}
+              <div className="rounded-2xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] p-3.5">
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[var(--pf-muted)]">
+                  Custom Categories & SMS Keywords (Synced to Code.gs)
+                </h3>
+                <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-4">
+                  <input
+                    type="text"
+                    value={newTagName}
+                    onChange={(e) => setNewTagName(e.target.value)}
+                    placeholder="Tag (e.g. Pets, Gym)"
+                    className="rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1.5 text-xs"
+                  />
+                  <select
+                    value={newTagCategory}
+                    onChange={(e) => setNewTagCategory(e.target.value as TransactionCategory)}
+                    className="rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2 py-1.5 text-xs"
+                  >
+                    {ALL_CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        Sheet: {c}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={newTagKeywords}
+                    onChange={(e) => setNewTagKeywords(e.target.value)}
+                    placeholder="Keywords (e.g. petshop,vet)"
+                    className="rounded-lg border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1.5 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newTagName.trim()) return;
+                      setConfig({
+                        ...config,
+                        customCategories: [
+                          ...(config.customCategories || []),
+                          {
+                            id: `cat-${Date.now()}`,
+                            tagName: newTagName.trim(),
+                            sheetCategory: newTagCategory,
+                            smsKeywords: newTagKeywords.trim() || newTagName.trim(),
+                          },
+                        ],
+                      });
+                      setNewTagName("");
+                      setNewTagKeywords("");
+                    }}
+                    className="inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Add</span>
+                  </button>
+                </div>
+
+                {(config.customCategories || []).length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {(config.customCategories || []).map((t) => (
+                      <span
+                        key={t.id}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1 text-[11px]"
+                      >
+                        <strong>{t.tagName}</strong> → {t.sheetCategory} ({t.smsKeywords})
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfig({
+                              ...config,
+                              customCategories: (config.customCategories || []).filter(
+                                (item) => item.id !== t.id
+                              ),
+                            })
+                          }
+                          className="text-red-500"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* 5-Bucket Split */}
@@ -958,24 +1451,58 @@ export function OnboardingWizard({
                   </div>
 
                   {provisionStatus !== "done" && (
-                    <button
-                      type="button"
-                      disabled={provisionStatus !== "idle"}
-                      onClick={() => runAutomatedProvisioning()}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-500 disabled:opacity-60"
-                    >
-                      {provisionStatus !== "idle" ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          <span>Provisioning...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Rocket className="h-3.5 w-3.5" />
-                          <span>1-Click Cloud Setup</span>
-                        </>
+                    <div className="flex flex-wrap gap-2">
+                      {initialProvisioning && initialProvisioning.spreadsheetId !== "demo-sheet-id" && (
+                        <button
+                          type="button"
+                          disabled={provisionStatus !== "idle"}
+                          onClick={async () => {
+                            if (!accessToken || isDemoMode) return;
+                            setProvisionError(null);
+                            setProvisionStatus("patch");
+                            try {
+                              await syncConfigToExistingSheet(
+                                accessToken,
+                                initialProvisioning.spreadsheetId,
+                                config,
+                                initialProvisioning
+                              );
+                              await runAutomatedProvisioning(
+                                initialProvisioning.spreadsheetId,
+                                initialProvisioning.scriptId
+                              );
+                            } catch (e) {
+                              setProvisionStatus("idle");
+                              setProvisionError(
+                                e instanceof Error ? e.message : "Failed to update & redeploy"
+                              );
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-bold text-amber-950 shadow-sm hover:bg-amber-400 disabled:opacity-60"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          <span>Update Sheet & Redeploy Script</span>
+                        </button>
                       )}
-                    </button>
+                      <button
+                        type="button"
+                        disabled={provisionStatus !== "idle"}
+                        onClick={() => runAutomatedProvisioning()}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-500 disabled:opacity-60"
+                      >
+                        {provisionStatus !== "idle" ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <span>Provisioning...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Rocket className="h-3.5 w-3.5" />
+                            <span>1-Click Cloud Setup</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
                   )}
                 </div>
 
@@ -1295,28 +1822,69 @@ export function OnboardingWizard({
                   </p>
                 </div>
 
-                {/* Test Connection Button */}
+                {/* Test Connection & Auto-Create Month Sheet Button */}
                 {provisioning?.webAppUrl && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={handleTestConnection}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3.5 py-2 text-xs font-bold text-[var(--pf-text)] hover:border-emerald-500"
-                    >
-                      <Wifi className="h-3.5 w-3.5 text-emerald-600" />
-                      <span>{pingStatus === "testing" ? "Testing..." : "Test Connection"}</span>
-                    </button>
+                  <div className="space-y-2 pt-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={handleTestConnection}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3.5 py-2 text-xs font-bold text-[var(--pf-text)] hover:border-emerald-500"
+                      >
+                        <Wifi className="h-3.5 w-3.5 text-emerald-600" />
+                        <span>
+                          {pingStatus === "testing"
+                            ? "Verifying..."
+                            : "Verify Webhook & Create Month Tab"}
+                        </span>
+                      </button>
 
-                    {pingStatus === "ok" && (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-bold text-emerald-700 dark:text-emerald-400">
-                        <ShieldCheck className="h-3.5 w-3.5" />
-                        Webhook Active & Connected!
-                      </span>
-                    )}
+                      {pingStatus === "ok" && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                          Authorized & Active!{" "}
+                          {pingDetails?.activeTab ? `(${pingDetails.activeTab} Ready)` : ""}
+                        </span>
+                      )}
+                    </div>
+
                     {pingStatus === "error" && (
-                      <span className="text-xs font-semibold text-amber-600">
-                        Could not reach webhook yet — verify deployment access is Anyone.
-                      </span>
+                      <div className="rounded-xl border border-amber-400/60 bg-amber-50 p-3 text-[11px] text-amber-950 dark:bg-amber-950/30 dark:text-amber-200">
+                        <p className="font-bold">
+                          {pingDetails?.invalidUrlReason ||
+                            pingDetails?.error ||
+                            "Webhook is not yet authorized to access your Sheet."}
+                        </p>
+                        {pingDetails?.needsAuthorization && (
+                          <div className="mt-2 space-y-1.5">
+                            <p>
+                              Google requires a 1-time permission approval on a newly deployed Apps Script before Apple Shortcuts can write to your Sheet. Tap below to open the Web App URL in Safari & approve access, then re-test:
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                              <a
+                                href={provisioning.webAppUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 font-bold text-amber-950"
+                              >
+                                <span>Open /exec in Safari</span>
+                                <ExternalLink className="h-3 w-3" />
+                              </a>
+                              {provisioning.scriptId && (
+                                <a
+                                  href={`https://script.google.com/d/${provisioning.scriptId}/edit`}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 px-2.5 py-1 font-bold"
+                                >
+                                  <span>Authorize Script Project</span>
+                                  <ExternalLink className="h-3 w-3" />
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}

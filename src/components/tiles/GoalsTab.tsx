@@ -109,19 +109,29 @@ export function GoalsTab({
       {/* 3 Tracked Investment Vehicles */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         {portfolio.vehicles.map((vehicle, idx) => {
-          const liveTarget = config.investmentVehicles[idx]?.targetAmount ?? vehicle.targetAmount;
-          const liveTargetDate = config.investmentVehicles[idx]?.targetDate ?? vehicle.targetDate;
+          const allVehicleConfigs = [
+            ...config.investmentVehicles,
+            ...(config.extraVehicles || []),
+          ];
+          const liveTarget = allVehicleConfigs[idx]?.targetAmount ?? vehicle.targetAmount;
+          const liveTargetDate = allVehicleConfigs[idx]?.targetDate ?? vehicle.targetDate;
+          const vehicleType = allVehicleConfigs[idx]?.vehicleType ?? vehicle.vehicleType ?? "RD";
           const hasTarget = liveTarget > 0;
           const pct = hasTarget
             ? Math.min(100, Math.round((vehicle.totalCorpus / liveTarget) * 100))
             : 0;
           return (
-            <div key={vehicle.name} className="bento-card flex flex-col justify-between p-4">
+            <div key={`${vehicle.name}-${idx}`} className="bento-card flex flex-col justify-between p-4">
               <div>
                 <div className="flex items-start justify-between gap-2">
-                  <h3 className="text-sm font-bold leading-snug text-[var(--pf-text)]">
-                    {vehicle.name}
-                  </h3>
+                  <div>
+                    <span className="inline-block rounded-md bg-[var(--pf-subtle)] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-[var(--pf-muted)]">
+                      {vehicleType}
+                    </span>
+                    <h3 className="mt-1 text-sm font-bold leading-snug text-[var(--pf-text)]">
+                      {vehicle.name}
+                    </h3>
+                  </div>
                   <div className="flex shrink-0 items-center gap-1">
                     <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
                       +{formatCurrency(vehicle.monthlyAdded, sym)}/mo

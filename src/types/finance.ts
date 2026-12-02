@@ -67,13 +67,47 @@ export interface RecurringBillConfig {
   smsKeyword: string;
 }
 
+export type DepositVehicleType =
+  | "RD"
+  | "FD"
+  | "Post Office"
+  | "SIP"
+  | "PPF / NPS"
+  | "Other";
+
 export interface InvestmentVehicleConfig {
   id: string;
   name: string;
+  vehicleType?: DepositVehicleType;
   openingCorpus: number;
   smsKeyword: string;
   targetAmount: number; // 0 = ongoing (no cap)
   targetDate?: string; // optional yyyy-MM-dd
+}
+
+export interface ExtraBankConfig {
+  id: string;
+  name: string;
+  last4: string;
+  debitCardLast4?: string;
+  smsKeyword?: string;
+}
+
+export interface CustomSmsRule {
+  id: string;
+  sampleSms: string;
+  keyword: string;
+  bank: string;
+  type: TransactionType;
+  category: TransactionCategory;
+  mode: string;
+}
+
+export interface CustomCategoryTag {
+  id: string;
+  tagName: string;
+  sheetCategory: TransactionCategory;
+  smsKeywords: string;
 }
 
 export interface BucketSplitConfig {
@@ -90,14 +124,20 @@ export interface UserConfig {
   currencySymbol: string;
   salaryBankName: string;
   salaryBankLast4: string;
+  salaryBankDebitLast4?: string;
   spendingBankName: string;
   spendingBankLast4: string;
+  spendingBankDebitLast4?: string;
   selfMobileLast5: string;
+  extraBanks?: ExtraBankConfig[];
   creditFacilities: [CreditFacilityConfig, CreditFacilityConfig, CreditFacilityConfig];
   rolloverDay: number;
   salarySmsKeyword: string;
   recurringBills: RecurringBillConfig[];
   investmentVehicles: [InvestmentVehicleConfig, InvestmentVehicleConfig, InvestmentVehicleConfig];
+  extraVehicles?: InvestmentVehicleConfig[];
+  customSmsRules?: CustomSmsRule[];
+  customCategories?: CustomCategoryTag[];
   buckets: BucketSplitConfig;
 }
 
@@ -188,6 +228,7 @@ export interface MonthlySnapshot {
 
 export interface PortfolioVehicleSummary {
   name: string;
+  vehicleType?: DepositVehicleType;
   openingCorpus: number;
   monthlyAdded: number;
   totalCorpus: number;
@@ -214,9 +255,12 @@ export const DEFAULT_USER_CONFIG: UserConfig = {
   currencySymbol: "₹",
   salaryBankName: "Federal Bank",
   salaryBankLast4: "",
+  salaryBankDebitLast4: "",
   spendingBankName: "HDFC Bank",
   spendingBankLast4: "",
+  spendingBankDebitLast4: "",
   selfMobileLast5: "",
+  extraBanks: [],
   creditFacilities: [
     {
       id: "cc-1",
@@ -257,10 +301,13 @@ export const DEFAULT_USER_CONFIG: UserConfig = {
     { id: "bill-6", label: "Monthly RD", amount: 0, smsKeyword: "rd" },
   ],
   investmentVehicles: [
-    { id: "inv-1", name: "RD 1", openingCorpus: 0, smsKeyword: "RD 1", targetAmount: 200000 },
-    { id: "inv-2", name: "RD 2", openingCorpus: 0, smsKeyword: "RD 2", targetAmount: 150000 },
-    { id: "inv-3", name: "Mutual Fund SIP", openingCorpus: 0, smsKeyword: "SIP", targetAmount: 500000 },
+    { id: "inv-1", name: "RD 1", vehicleType: "RD", openingCorpus: 0, smsKeyword: "RD 1", targetAmount: 200000 },
+    { id: "inv-2", name: "RD 2", vehicleType: "RD", openingCorpus: 0, smsKeyword: "RD 2", targetAmount: 150000 },
+    { id: "inv-3", name: "Mutual Fund SIP", vehicleType: "SIP", openingCorpus: 0, smsKeyword: "SIP", targetAmount: 500000 },
   ],
+  extraVehicles: [],
+  customSmsRules: [],
+  customCategories: [],
   buckets: {
     house: 35,
     investment: 20,

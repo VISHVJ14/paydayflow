@@ -24,6 +24,8 @@ import {
   clearAllLocalState,
   discoverExistingWorkspace,
   getCachedSession,
+  linkExistingSpreadsheet,
+  loadLastUserKey,
   loadStoredUserBundle,
   OAuthSession,
   requestGoogleAccessToken,
@@ -42,6 +44,10 @@ const THEME_KEY = "paydayflow_theme";
 
 export default function PaydayFlowApp() {
   const [session, setSession] = useState<OAuthSession | null>(null);
+  const [activeUserKey, setActiveUserKey] = useState<string | null>(null);
+  const [needsReconnect, setNeedsReconnect] = useState(false);
+  const [isIosSafariBrowser, setIsIosSafariBrowser] = useState(false);
+  const [pendingSheetParam, setPendingSheetParam] = useState<string | null>(null);
   const [isDemoMode, setIsDemoMode] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -80,18 +86,63 @@ export default function PaydayFlowApp() {
     });
   };
 
-  // Restore cached session on load
+  // Detect iOS Safari (not yet added to Home Screen) & ?sheet= transfer URL
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const ua = window.navigator.userAgent;
+    const isIos = /iPhone|iPad|iPod/i.test(ua);
+    const isStandalone =
+      window.matchMedia("(display-mode: standalone)").matches ||
+      (window.navigator as { standalone?: boolean }).standalone === true;
+    setIsIosSafariBrowser(isIos && !isStandalone);
+
+    const params = new URLSearchParams(window.location.search);
+    const sheetParam = params.get("sheet");
+    if (sheetParam) {
+      setPendingSheetParam(sheetParam);
+    }
+  }, []);
+
+  // Restore cached session OR persistent saved user setup on load
   useEffect(() => {
     const cached = getCachedSession();
-    if (!cached) return;
-    setSession(cached);
-    const bundle = loadStoredUserBundle(cached.userKey);
-    if (bundle) {
-      setConfig(bundle.config);
-      setProvisioning(bundle.provisioning);
-      setShowWizard(false);
-    } else {
-      setShowWizard(true);
+    if (cached) {
+      setSession(cached);
+      setActiveUserKey(cached.userKey);
+      setNeedsReconnect(false);
+      const bundle = loadStoredUserBundle(cached.userKey);
+      if (bundle) {
+        setConfig(bundle.config);
+        setProvisioning(bundle.provisioning);
+        setShowWizard(false);
+      } else {
+        setShowWizard(true);
+      }
+      return;
+    }
+
+    // Even if 1-hour OAuth token expired or PWA was closed, restore their dashboard immediately
+    const lastKey = loadLastUserKey();
+    if (lastKey) {
+      const savedBundle = loadStoredUserBundle(lastKey);
+      if (savedBundle) {
+        setActiveUserKey(lastKey);
+        setConfig(savedBundle.config);
+        setProvisioning(savedBundle.provisioning);
+        setShowWizard(false);
+        setNeedsReconnect(true);
+
+        if (GOOGLE_CLIENT_ID) {
+          requestGoogleAccessToken(GOOGLE_CLIENT_ID, true)
+            .then((refreshed) => {
+              setSession(refreshed);
+              setNeedsReconnect(false);
+            })
+            .catch(() => {
+              // Keep cached dashboard open and show 1-tap Reconnect banner
+            });
+        }
+      }
     }
   }, []);
 
@@ -100,12 +151,13 @@ export default function PaydayFlowApp() {
     try {
       const refreshed = await requestGoogleAccessToken(GOOGLE_CLIENT_ID, true);
       setSession(refreshed);
+      setNeedsReconnect(false);
     } catch {
-      setSession(null);
+      setNeedsReconnect(true);
     }
   }, []);
 
-  const handleGoogleSignIn = async () => {
+  const handleGoogleSignIn = async (silent = false) => {
     setAuthError(null);
     if (!GOOGLE_CLIENT_ID) {
       setAuthError(
@@ -116,9 +168,30 @@ export default function PaydayFlowApp() {
 
     setAuthLoading(true);
     try {
-      const nextSession = await requestGoogleAccessToken(GOOGLE_CLIENT_ID, false);
+      const nextSession = await requestGoogleAccessToken(GOOGLE_CLIENT_ID, silent);
       setSession(nextSession);
+      setActiveUserKey(nextSession.userKey);
+      setNeedsReconnect(false);
       setIsDemoMode(false);
+
+      // 0. If opened via ?sheet=<id> transfer link, auto-link immediately
+      if (pendingSheetParam) {
+        try {
+          const linked = await linkExistingSpreadsheet(
+            nextSession.accessToken,
+            pendingSheetParam,
+            DEFAULT_USER_CONFIG
+          );
+          saveStoredUserBundle(nextSession.userKey, linked);
+          setConfig(linked.config);
+          setProvisioning(linked.provisioning);
+          setShowWizard(false);
+          setPendingSheetParam(null);
+          return;
+        } catch {
+          // fallback to normal discovery
+        }
+      }
 
       // 1. Check scoped localStorage
       const localBundle = loadStoredUserBundle(nextSession.userKey);
@@ -211,6 +284,8 @@ export default function PaydayFlowApp() {
   const handleSignOut = () => {
     signOutSessionOnly();
     setSession(null);
+    setActiveUserKey(null);
+    setNeedsReconnect(false);
     setIsDemoMode(false);
     setProvisioning(null);
     setConfig(DEFAULT_USER_CONFIG);
@@ -220,6 +295,8 @@ export default function PaydayFlowApp() {
   const handleWipeLocalData = () => {
     clearAllLocalState();
     setSession(null);
+    setActiveUserKey(null);
+    setNeedsReconnect(false);
     setIsDemoMode(false);
     setProvisioning(null);
     setConfig(DEFAULT_USER_CONFIG);
@@ -229,13 +306,14 @@ export default function PaydayFlowApp() {
   const sync = useFinanceSync({
     accessToken: session?.accessToken || null,
     spreadsheetId: provisioning?.spreadsheetId || null,
+    userKey: activeUserKey,
     config,
     isDemoMode,
     onTokenExpired: handleTokenExpired,
   });
 
-  // Unauthenticated Welcome Gate
-  if (!session && !isDemoMode) {
+  // Unauthenticated Welcome Gate (only shown when no active session AND no persistent saved setup)
+  if (!session && !activeUserKey && !isDemoMode) {
     return (
       <main className="flex min-h-dvh flex-col items-center justify-center px-4 py-10 safe-top safe-bottom">
         <motion.div
@@ -281,6 +359,16 @@ export default function PaydayFlowApp() {
             </div>
           </div>
 
+          {isIosSafariBrowser && (
+            <div className="mt-4 flex items-start gap-2 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-xs text-emerald-950 dark:text-emerald-200">
+              <Smartphone className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+              <span>
+                <strong>iPhone Tip:</strong> Tap <strong>Share (↑) → Add to Home Screen</strong>{" "}
+                <em>first</em>, then open <strong>PaydayFlow</strong> from your Home Screen so your setup stays permanently inside the app!
+              </span>
+            </div>
+          )}
+
           {!GOOGLE_CLIENT_ID && (
             <div className="mt-4 flex items-start gap-2 rounded-2xl border border-amber-400/50 bg-amber-50 p-3 text-xs text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
@@ -302,7 +390,7 @@ export default function PaydayFlowApp() {
               whileTap={{ scale: 0.98 }}
               type="button"
               disabled={authLoading}
-              onClick={handleGoogleSignIn}
+              onClick={() => handleGoogleSignIn(false)}
               className="flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-4 py-3 text-sm font-bold text-white shadow-md shadow-emerald-600/20 transition hover:bg-emerald-500 disabled:opacity-60"
             >
               <ShieldCheck className="h-4 w-4" />
@@ -383,6 +471,22 @@ export default function PaydayFlowApp() {
       )}
 
       <main className="mx-auto max-w-4xl px-4 pt-4">
+        {needsReconnect && !session && !isDemoMode && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-400/50 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 dark:bg-amber-950/30 dark:text-amber-200">
+            <span>
+              <strong>Google session paused</strong> (1-hour security timeout) — showing your last synced Sheet data.
+            </span>
+            <button
+              type="button"
+              disabled={authLoading}
+              onClick={() => handleGoogleSignIn(false)}
+              className="rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-bold text-amber-950 hover:bg-amber-400"
+            >
+              {authLoading ? "Reconnecting..." : "Tap to Reconnect Sync"}
+            </button>
+          </div>
+        )}
+
         {activeTab === "today" && (
           <TodayTab
             snapshot={sync.snapshot}

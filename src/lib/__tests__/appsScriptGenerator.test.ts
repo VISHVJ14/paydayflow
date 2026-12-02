@@ -10,8 +10,20 @@ const TEST_CONFIG: UserConfig = {
   salaryBankLast4: "1122",
   spendingBankName: "HDFC Bank",
   spendingBankLast4: "4321",
+  spendingBankDebitLast4: "5511",
   rolloverDay: 25,
   salarySmsKeyword: "ACMEPAY",
+  customSmsRules: [
+    {
+      id: "r-1",
+      sampleSms: "",
+      keyword: "pawcare",
+      bank: "HDFC Bank",
+      type: "Debit",
+      category: "Health",
+      mode: "UPI",
+    },
+  ],
   creditFacilities: [
     {
       id: "cc-1",
@@ -154,6 +166,7 @@ function createMockSpreadsheetHarness(initialTabs: Record<string, unknown[][]> =
   };
 
   const ss = {
+    getName: () => "Vishnu Financial Manager",
     getSheetByName: (name: string) => (sheets.has(name) ? makeSheetApi(name) : null),
     setActiveSheet: (sheetApi: { getName: () => string }) => {
       activeSheetName = sheetApi.getName();
@@ -332,5 +345,39 @@ describe("appsScriptGenerator", () => {
     expect(parsedCard.mode).toBe("Credit Card");
     expect(parsedCard.amount).toBe(1299);
     expect(parsedCard.category).toBe("Shopping");
+  });
+
+  it("handles setup=1 month creation, Debit Card detection, FD/Post Office deposits, and raw text doPost payloads", () => {
+    const manifest = JSON.parse(generateAppsScriptManifest("Asia/Kolkata"));
+    expect(manifest.oauthScopes).toContain("https://www.googleapis.com/auth/spreadsheets");
+
+    const harness = createMockSpreadsheetHarness();
+    const setupRes = JSON.parse(
+      harness.ctx.doGet({ parameter: { setup: "1" } }) as string
+    ) as { status: string; spreadsheetAuthorized: boolean; sheetName: string; activeTab: string };
+    expect(setupRes.status).toBe("active");
+    expect(setupRes.spreadsheetAuthorized).toBe(true);
+    expect(setupRes.sheetName).toBe("Vishnu Financial Manager");
+    expect(setupRes.activeTab).toBeTruthy();
+
+    // Raw text body from Apple Shortcuts
+    const rawPostRes = JSON.parse(
+      harness.ctx.doPost({
+        postData: {
+          contents: "Rs.850.00 spent using HDFC Bank Debit Card XX5511 at Pawcare Clinic.",
+        },
+      }) as string
+    ) as { status: string; transaction: { mode: string; bank: string; category: string } };
+    expect(rawPostRes.status).toBe("logged");
+    expect(rawPostRes.transaction.bank).toBe("HDFC Bank");
+    expect(rawPostRes.transaction.mode).toBe("Debit Card");
+    expect(rawPostRes.transaction.category).toBe("Health");
+
+    // Post Office / Fixed Deposit detection
+    const fdParsed = harness.ctx.parseBankSMS(
+      "Rs.10,000.00 debited from HDFC Bank A/c XX4321 via UPI/P2M/123456789012/Post Office FD.",
+      new Date(2026, 11, 2)
+    ) as { category: string };
+    expect(fdParsed.category).toBe("RD / SIP / Investments");
   });
 });

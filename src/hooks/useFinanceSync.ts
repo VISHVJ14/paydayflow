@@ -5,6 +5,8 @@ import {
   appendTransactionToSheet,
   deleteTransactionRowInSheet,
   fetchSyncedFinanceData,
+  loadSnapshotCache,
+  saveSnapshotCache,
   updateTransactionCategoryInSheet,
   updateTransactionRowInSheet,
 } from "@/lib/googleApi";
@@ -24,6 +26,7 @@ import {
 export interface UseFinanceSyncOptions {
   accessToken: string | null;
   spreadsheetId: string | null;
+  userKey?: string | null;
   config: UserConfig;
   isDemoMode: boolean;
   onTokenExpired?: () => void;
@@ -34,6 +37,7 @@ const CHECK_HISTORY_KEY = "paydayflow_daily_checks";
 export function useFinanceSync({
   accessToken,
   spreadsheetId,
+  userKey,
   config,
   isDemoMode,
   onTokenExpired,
@@ -41,6 +45,16 @@ export function useFinanceSync({
   const initialDemo = buildDemoSnapshot(config);
   const [snapshot, setSnapshot] = useState<MonthlySnapshot>(initialDemo.snapshot);
   const [portfolio, setPortfolio] = useState<PortfolioSummary>(initialDemo.portfolio);
+
+  // Hydrate cached snapshot immediately for instant offline / expired-token PWA startup
+  useEffect(() => {
+    if (isDemoMode || !userKey) return;
+    const cached = loadSnapshotCache(userKey);
+    if (cached) {
+      setSnapshot(cached.snapshot);
+      setPortfolio(cached.portfolio);
+    }
+  }, [isDemoMode, userKey]);
   const [selectedTab, setSelectedTab] = useState<string | undefined>(undefined);
   const [periodMode, setPeriodMode] = useState<MasterPeriodMode>("Single Month");
   const [isSyncing, setIsSyncing] = useState(false);
@@ -90,6 +104,12 @@ export function useFinanceSync({
         );
         setSnapshot(result.snapshot);
         setPortfolio(result.portfolio);
+        if (userKey) {
+          saveSnapshotCache(userKey, {
+            snapshot: result.snapshot,
+            portfolio: result.portfolio,
+          });
+        }
         if (!tabOverride && !selectedTab) {
           setSelectedTab(result.activeTab);
         }
@@ -105,7 +125,7 @@ export function useFinanceSync({
         setIsSyncing(false);
       }
     },
-    [accessToken, config, isDemoMode, onTokenExpired, periodMode, selectedTab, spreadsheetId]
+    [accessToken, config, isDemoMode, onTokenExpired, periodMode, selectedTab, spreadsheetId, userKey]
   );
 
   // Initial sync + 20-second polling while visible + window focus sync

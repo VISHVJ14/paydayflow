@@ -49,12 +49,21 @@ export function SettingsModal({
   onWipeLocalData,
 }: SettingsModalProps) {
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [copiedTransferLink, setCopiedTransferLink] = useState(false);
 
   const copyWebhook = async () => {
     if (!provisioning?.webAppUrl) return;
     await navigator.clipboard.writeText(provisioning.webAppUrl);
     setCopiedWebhook(true);
     setTimeout(() => setCopiedWebhook(false), 1800);
+  };
+
+  const copyTransferLink = async () => {
+    if (!provisioning?.spreadsheetId || typeof window === "undefined") return;
+    const url = `${window.location.origin}/?sheet=${provisioning.spreadsheetId}`;
+    await navigator.clipboard.writeText(url);
+    setCopiedTransferLink(true);
+    setTimeout(() => setCopiedTransferLink(false), 1800);
   };
 
   return (
@@ -160,6 +169,25 @@ export function SettingsModal({
                         </button>
                       </div>
                     </div>
+                  )}
+
+                  {provisioning.spreadsheetId && provisioning.spreadsheetId !== "demo-sheet-id" && (
+                    <button
+                      type="button"
+                      onClick={copyTransferLink}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-3 py-1.5 text-[11px] font-bold text-[var(--pf-text)] hover:border-emerald-500/40"
+                    >
+                      {copiedTransferLink ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5 text-[var(--pf-muted)]" />
+                      )}
+                      <span>
+                        {copiedTransferLink
+                          ? "Transfer Link Copied!"
+                          : "Copy Setup Link (Safari → Home Screen / New Device)"}
+                      </span>
+                    </button>
                   )}
                 </div>
               )}

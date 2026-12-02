@@ -230,8 +230,20 @@ export async function requestGoogleAccessToken(
   });
 }
 
+const LAST_USER_KEY = "paydayflow_last_user_key";
+const SNAPSHOT_CACHE_PREFIX = "paydayflow_snapshot_cache_";
+
 export function getUserStorageKey(userKey: string): string {
   return `${LOCAL_PREFIX}${userKey}`;
+}
+
+export function loadLastUserKey(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return localStorage.getItem(LAST_USER_KEY);
+  } catch {
+    return null;
+  }
 }
 
 export function loadStoredUserBundle(userKey: string): StoredUserBundle | null {
@@ -248,6 +260,32 @@ export function loadStoredUserBundle(userKey: string): StoredUserBundle | null {
 export function saveStoredUserBundle(userKey: string, bundle: StoredUserBundle): void {
   if (typeof window === "undefined") return;
   localStorage.setItem(getUserStorageKey(userKey), JSON.stringify(bundle));
+  localStorage.setItem(LAST_USER_KEY, userKey);
+}
+
+export function saveSnapshotCache(
+  userKey: string,
+  data: { snapshot: MonthlySnapshot; portfolio: PortfolioSummary }
+): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(`${SNAPSHOT_CACHE_PREFIX}${userKey}`, JSON.stringify(data));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadSnapshotCache(
+  userKey: string
+): { snapshot: MonthlySnapshot; portfolio: PortfolioSummary } | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(`${SNAPSHOT_CACHE_PREFIX}${userKey}`);
+    if (!raw) return null;
+    return JSON.parse(raw) as { snapshot: MonthlySnapshot; portfolio: PortfolioSummary };
+  } catch {
+    return null;
+  }
 }
 
 export function signOutSessionOnly(): void {
@@ -734,9 +772,57 @@ export async function provisionAppsScriptWebApp(
       accessToken,
       {
         method: "POST",
-        body: JSON.stringify({ description: "PaydayFlow Web App v1.0" }),
+        body: JSON.stringify({ description: `PaydayFlow Web App (${new Date().toISOString()})` }),
       }
     );
+
+    // Check for an existing Web App deployment to update in-place (preserves the /exec URL!)
+    let existingDeploymentId: string | undefined;
+    let existingWebAppUrl: string | undefined;
+    try {
+      const listRes = await googleFetch<{
+        deployments?: {
+          deploymentId: string;
+          entryPoints?: { entryPointType: string; webApp?: { url: string } }[];
+        }[];
+      }>(`https://script.googleapis.com/v1/projects/${scriptId}/deployments`, accessToken);
+
+      const webDep = listRes.deployments?.find((d) =>
+        d.entryPoints?.some((ep) => ep.webApp?.url)
+      );
+      if (webDep) {
+        existingDeploymentId = webDep.deploymentId;
+        existingWebAppUrl = webDep.entryPoints?.find((ep) => ep.webApp?.url)?.webApp?.url;
+      }
+    } catch {
+      // ignore and create a fresh deployment
+    }
+
+    if (existingDeploymentId) {
+      const updated = await googleFetch<{
+        deploymentId: string;
+        entryPoints?: { entryPointType: string; webApp?: { url: string } }[];
+      }>(
+        `https://script.googleapis.com/v1/projects/${scriptId}/deployments/${existingDeploymentId}`,
+        accessToken,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            deploymentConfig: {
+              versionNumber: version.versionNumber,
+              manifestFileName: "appsscript",
+              description: "PaydayFlow Live Webhook",
+            },
+          }),
+        }
+      );
+
+      const webAppUrl =
+        updated.entryPoints?.find((ep) => ep.webApp?.url)?.webApp?.url ||
+        existingWebAppUrl ||
+        `https://script.google.com/macros/s/${updated.deploymentId}/exec`;
+      return { scriptId, webAppUrl };
+    }
 
     const deployment = await googleFetch<{
       deploymentId: string;
@@ -1155,7 +1241,7 @@ export async function fetchSyncedFinanceData(
     })
     .slice(0, 3);
 
-  const vehicles = [0, 1, 2].map((i) => {
+  const primaryVehicles = [0, 1, 2].map((i) => {
     const row = vehicleRows[i] || [];
     const name = String(row[0] || config.investmentVehicles[i]?.name || `Vehicle ${i + 1}`);
     const addedFromSheet = parseSheetNum(row[1]);
@@ -1178,6 +1264,7 @@ export async function fetchSyncedFinanceData(
 
     return {
       name,
+      vehicleType: config.investmentVehicles[i]?.vehicleType || "RD",
       openingCorpus,
       monthlyAdded,
       totalCorpus,
@@ -1185,6 +1272,33 @@ export async function fetchSyncedFinanceData(
       targetDate: config.investmentVehicles[i]?.targetDate,
     };
   });
+
+  // Extra FD / Post Office / PPF / Bond vehicles configured by the user
+  const extraVehicles = (config.extraVehicles || []).map((ev) => {
+    const kwParts = (ev.smsKeyword || ev.name)
+      .toLowerCase()
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const monthlyAdded = transactions
+      .filter((t) => {
+        if (t.type !== "Debit" || t.category !== "RD / SIP / Investments") return false;
+        const hay = `${t.merchant} ${t.rawSms}`.toLowerCase();
+        return kwParts.some((k) => hay.includes(k));
+      })
+      .reduce((s, t) => s + t.amount, 0);
+    return {
+      name: ev.name,
+      vehicleType: ev.vehicleType || "FD",
+      openingCorpus: ev.openingCorpus || 0,
+      monthlyAdded,
+      totalCorpus: (ev.openingCorpus || 0) + monthlyAdded,
+      targetAmount: ev.targetAmount ?? 0,
+      targetDate: ev.targetDate,
+    };
+  });
+
+  const vehicles = [...primaryVehicles, ...extraVehicles];
 
   const verificationStatus = String(allocRow(42)[1] || allocRow(41)[1] || "Verified");
 
@@ -1319,6 +1433,84 @@ export async function syncConfigToExistingSheet(
 /**
  * Extracts a Google Spreadsheet ID from either a full Google Sheets URL or a raw ID.
  */
+export interface WebhookTestResult {
+  ok: boolean;
+  needsAuthorization?: boolean;
+  invalidUrlReason?: string;
+  sheetName?: string;
+  activeTab?: string;
+  error?: string;
+}
+
+export async function testWebhookConnection(webAppUrl: string): Promise<WebhookTestResult> {
+  const trimmed = webAppUrl.trim();
+  if (!trimmed) {
+    return { ok: false, invalidUrlReason: "No Webhook URL configured." };
+  }
+  if (/\/macros\/library\//i.test(trimmed)) {
+    return {
+      ok: false,
+      invalidUrlReason:
+        "This is a script library URL (/macros/library/...). Paste your Web App URL ending in /exec instead.",
+    };
+  }
+  if (!/^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec/i.test(trimmed)) {
+    return {
+      ok: false,
+      invalidUrlReason: "Webhook URL must start with https://script.google.com/macros/s/.../exec",
+    };
+  }
+
+  try {
+    const sep = trimmed.includes("?") ? "&" : "?";
+    const resp = await fetch(`${trimmed}${sep}setup=1`, { method: "GET", mode: "cors" });
+    if (!resp.ok) {
+      return {
+        ok: false,
+        needsAuthorization: resp.status === 401 || resp.status === 403,
+        error: `HTTP ${resp.status}`,
+      };
+    }
+    const text = await resp.text();
+    try {
+      const json = JSON.parse(text) as {
+        status?: string;
+        spreadsheetAuthorized?: boolean;
+        sheetName?: string;
+        activeTab?: string;
+        error?: string;
+      };
+      if (json.status === "active" && json.spreadsheetAuthorized !== false) {
+        return {
+          ok: true,
+          sheetName: json.sheetName,
+          activeTab: json.activeTab,
+        };
+      }
+      return {
+        ok: false,
+        needsAuthorization: json.status === "needs_auth" || json.spreadsheetAuthorized === false,
+        error: json.error || "Apps Script needs 1-time Google authorization.",
+      };
+    } catch {
+      // HTML returned instead of JSON -> Google returned an Authorization Required page!
+      return {
+        ok: false,
+        needsAuthorization: true,
+        error: "Google returned an authorization screen instead of JSON.",
+      };
+    }
+  } catch {
+    // CORS failure on Apps Script /exec happens when Google redirects to accounts.google.com for authorization
+    return {
+      ok: false,
+      needsAuthorization: true,
+      error:
+        "Apps Script needs 1-time authorization (or deploy access set to Anyone) before Shortcuts can write to your Sheet.",
+    };
+  }
+}
+
 export function extractSpreadsheetId(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
