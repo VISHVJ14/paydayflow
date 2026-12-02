@@ -421,5 +421,15 @@ describe("appsScriptGenerator", () => {
     expect(extraCardParsed.bank).toBe("Axis Ace");
     expect(extraCardParsed.mode).toBe("Credit Card");
     expect(extraCardParsed.category).toBe("Food & Groceries");
+
+    // Axis Bank A/c NACH debit should resolve to Axis Bank (not HDFC Bank fallback or Axis Credit Card)
+    const nachParsed = extraHarness.ctx.parseBankSMS(
+      "NACH debit towards TP ACH PNBHOUSINGFIN for INR 39,367.00 with UMRN UTIB7030909261004596 has been successfully processed in A/c no. XX3329 today - Axis Bank",
+      new Date(2026, 11, 2)
+    ) as { bank: string; mode: string; category: string; merchant: string };
+    expect(nachParsed.bank).toBe("Axis Bank");
+    expect(nachParsed.mode).toBe("Auto-Debit");
+    expect(nachParsed.category).toBe("Fixed Liabilities");
+    expect(nachParsed.merchant).toBe("TP ACH PNBHOUSINGFIN");
   });
 });

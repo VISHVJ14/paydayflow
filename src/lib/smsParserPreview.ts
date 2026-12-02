@@ -181,7 +181,7 @@ export function categorizeTransaction(
   }
 
   if (
-    /\b(rent|emi|loan|mortgage|electricity|bescom|tneb|mseb|water bill|gas bill|broadband|wifi|fiber|airtel|jio|act fibernet|insurance|lic|premium|tuition)\b/i.test(
+    /housingfin|pnbhousing|lichfl|finserv|\b(rent|emi|loan|mortgage|housing\s*finance|home\s*loan|hfl|electricity|bescom|tneb|mseb|water bill|gas bill|broadband|wifi|fiber|airtel|jio|act fibernet|insurance|lic|premium|tuition)\b/i.test(
       haystack
     )
   ) {
@@ -266,6 +266,14 @@ function extractMerchant(cleanSms: string): string {
     return tidy(infoMatch[1]);
   }
 
+  // 5b. NACH / Auto-debit "towards <merchant>"
+  const towardsMatch = cleanSms.match(
+    /\btowards\s+([A-Za-z0-9][A-Za-z0-9 &._'-]{1,42}?)(?=\s+(?:for|on|via|with|ref|upi|umrn|dated)\b|[.,;\r\n]|$)/i
+  );
+  if (towardsMatch && tidy(towardsMatch[1])) {
+    return tidy(towardsMatch[1]);
+  }
+
   // 6. at <merchant> / to <merchant> / from <merchant>
   const atToFrom = cleanSms.match(
     /\b(?:at|to|from|by)\s+([A-Za-z0-9][A-Za-z0-9 &._'-]{1,42}?)(?=\s+(?:on|via|ref|upi|avl|for|dated)\b|[.,;\r\n]|$)/i
@@ -316,7 +324,10 @@ function detectBankAndMode(
     }
   }
 
-  // 2. Check enabled Credit Cards / BNPL (primary 3 + extra cards, unless explicitly a Debit Card SMS)
+  // 2. Check enabled Credit Cards / BNPL (primary 3 + extra cards, unless explicitly a Debit Card or A/c NACH/transfer SMS)
+  const looksLikeBankAccountSms =
+    /\b(a\/?c|acct|account\s+no|nach|umrn|neft|imps|rtgs)\b/i.test(cleanSms) &&
+    !/\b(credit\s*card|card\s*ending|bnpl|pay\s*later)\b/i.test(cleanSms);
   const allCreditFacilities = [
     ...config.creditFacilities,
     ...(config.extraCreditFacilities || []),
@@ -324,6 +335,14 @@ function detectBankAndMode(
   if (!isExplicitDebitCard) {
     for (const facility of allCreditFacilities) {
       if (!facility.enabled) continue;
+      const last4Match =
+        facility.last4 &&
+        new RegExp(`(?:xx|x|\\*|ending|card\\s*)?\\b${escapeRegex(facility.last4)}\\b`, "i").test(
+          cleanSms
+        );
+      if (looksLikeBankAccountSms && !last4Match) {
+        continue;
+      }
       const kwMatch =
         facility.smsKeyword &&
         facility.smsKeyword
@@ -331,11 +350,6 @@ function detectBankAndMode(
           .map((s) => s.trim().toLowerCase())
           .filter(Boolean)
           .some((kw) => lower.includes(kw));
-      const last4Match =
-        facility.last4 &&
-        new RegExp(`(?:xx|x|\\*|ending|card\\s*)?\\b${escapeRegex(facility.last4)}\\b`, "i").test(
-          cleanSms
-        );
       const nameMatch = facility.name && lower.includes(facility.name.toLowerCase());
 
       if (kwMatch || last4Match || nameMatch) {
@@ -387,10 +401,40 @@ function detectBankAndMode(
   };
 
   let bank = config.spendingBankName || config.salaryBankName || "Primary Bank";
+  let matchedConfiguredBank = false;
   for (const b of allBanks) {
     if (b.name && matchBank(b.name, b.last4, b.smsKeyword)) {
       bank = b.name;
+      matchedConfiguredBank = true;
       break;
+    }
+  }
+
+  if (!matchedConfiguredBank) {
+    const knownBankPatterns: [RegExp, string][] = [
+      [/\baxis\s*bank\b|-\s*axis\b/i, "Axis Bank"],
+      [/\bhdfc\s*bank\b|-\s*hdfc\b/i, "HDFC Bank"],
+      [/\bicici\s*bank\b|-\s*icici\b/i, "ICICI Bank"],
+      [/\bfederal\s*bank\b|-\s*federal\b/i, "Federal Bank"],
+      [/\b(?:sbi|state\s*bank(?:\s+of\s+india)?)\b/i, "SBI"],
+      [/\bkotak(?:\s+mahindra)?\s*bank\b|-\s*kotak\b/i, "Kotak Bank"],
+      [/\bidfc\s*first(?:\s*bank)?\b/i, "IDFC First Bank"],
+      [/\bindusind(?:\s*bank)?\b/i, "IndusInd Bank"],
+      [/\byes\s*bank\b/i, "Yes Bank"],
+      [/\bpunjab\s*national\s*bank\b|\bpnb\b/i, "PNB"],
+      [/\bbank\s*of\s*baroda\b|\bbob\b/i, "Bank of Baroda"],
+      [/\bcanara\s*bank\b/i, "Canara Bank"],
+      [/\bunion\s*bank\b/i, "Union Bank"],
+      [/\brbl\s*bank\b/i, "RBL Bank"],
+      [/\bau\s*(?:small\s*finance\s*)?bank\b/i, "AU Bank"],
+      [/\bhsbc\b/i, "HSBC"],
+      [/\bstandard\s*chartered\b/i, "Standard Chartered"],
+    ];
+    for (const [pattern, detectedName] of knownBankPatterns) {
+      if (pattern.test(cleanSms)) {
+        bank = detectedName;
+        break;
+      }
     }
   }
 
@@ -640,7 +684,8 @@ export function extractSuggestedKeyword(rawSms: string, config: UserConfig): str
     parsed.merchant !== "Bank Transaction" &&
     parsed.merchant.length >= 3
   ) {
-    return parsed.merchant;
+    const cleanedMerchant = parsed.merchant.replace(/^TP\s+ACH\s+/i, "").trim();
+    return cleanedMerchant.length >= 3 ? cleanedMerchant : parsed.merchant;
   }
 
   const infoMatch = clean.match(/\bInfo[:\s-]+([A-Za-z0-9*/._-]{3,28})/i);

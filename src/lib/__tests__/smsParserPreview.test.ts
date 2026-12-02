@@ -252,5 +252,14 @@ describe("smsParserPreview", () => {
     const invalidCheck = validateKeywordAgainstSms("Spotify, Netflix", sampleSms);
     expect(invalidCheck.valid).toBe(false);
     expect(invalidCheck.missingKeywords).toEqual(["Netflix"]);
+
+    const nachSms =
+      "NACH debit towards TP ACH PNBHOUSINGFIN for INR 39,367.00 with UMRN UTIB7030909261004596 has been successfully processed in A/c no. XX3329 today - Axis Bank";
+    const parsedNach = parseBankSMSPreview(nachSms, TEST_CONFIG);
+    expect(parsedNach.bank).toBe("Axis Bank");
+    expect(parsedNach.mode).toBe("Auto-Debit");
+    expect(parsedNach.category).toBe("Fixed Liabilities");
+    expect(parsedNach.merchant).toBe("TP ACH PNBHOUSINGFIN");
+    expect(extractSuggestedKeyword(nachSms, TEST_CONFIG)).toBe("PNBHOUSINGFIN");
   });
 });

@@ -766,7 +766,7 @@ function categorizeTransaction(merchant, cleanSms, type, bank, mode) {
     }
   }
 
-  if (/\\b(rent|emi|loan|mortgage|electricity|bescom|tneb|mseb|water bill|gas bill|broadband|wifi|fiber|airtel|jio|act fibernet|insurance|lic|premium|tuition)\\b/i.test(haystack)) {
+  if (/housingfin|pnbhousing|lichfl|finserv|\\b(rent|emi|loan|mortgage|housing\\s*finance|home\\s*loan|hfl|electricity|bescom|tneb|mseb|water bill|gas bill|broadband|wifi|fiber|airtel|jio|act fibernet|insurance|lic|premium|tuition)\\b/i.test(haystack)) {
     return "Fixed Liabilities";
   }
   if (/\\b(swiggy|zomato|zepto|blinkit|instamart|bigbasket|dmart|grocery|groceries|restaurant|cafe|coffee|starbucks|chai|bakery|food|dining|kfc|mcdonald|dominos|pizza|biryani|supermarket)\\b/i.test(haystack)) {
@@ -809,9 +809,17 @@ function detectBankAndMode_(cleanSms) {
     }
   }
 
+  var looksLikeBankAccountSms =
+    /\\b(a\\/?c|acct|account\\s+no|nach|umrn|neft|imps|rtgs)\\b/i.test(cleanSms) &&
+    !/\\b(credit\\s*card|card\\s*ending|bnpl|pay\\s*later)\\b/i.test(cleanSms);
+
   if (!isExplicitDebitCard) {
     for (var i = 0; i < CONFIG.CREDIT_FACILITIES.length; i++) {
       var fac = CONFIG.CREDIT_FACILITIES[i];
+      var last4Matched = fac.last4 && new RegExp("(?:xx|x|\\\\*|ending|card\\\\s*)?\\\\b" + escapeRegex_(fac.last4) + "\\\\b", "i").test(cleanSms);
+      if (looksLikeBankAccountSms && !last4Matched) {
+        continue;
+      }
       var kwMatched = false;
       if (fac.smsKeyword) {
         var kws = fac.smsKeyword.split(",");
@@ -823,7 +831,6 @@ function detectBankAndMode_(cleanSms) {
           }
         }
       }
-      var last4Matched = fac.last4 && new RegExp("(?:xx|x|\\\\*|ending|card\\\\s*)?\\\\b" + escapeRegex_(fac.last4) + "\\\\b", "i").test(cleanSms);
       var nameMatched = fac.name && lower.indexOf(fac.name.toLowerCase()) !== -1;
 
       if (kwMatched || last4Matched || nameMatched) {
@@ -850,11 +857,41 @@ function detectBankAndMode_(cleanSms) {
   }
 
   var bank = CONFIG.SPENDING_BANK_NAME || CONFIG.SALARY_BANK_NAME || "Primary Bank";
+  var matchedConfiguredBank = false;
   for (var bi = 0; bi < allBanks.length; bi++) {
     var bItem = allBanks[bi];
     if (bItem.name && matchesBank_(cleanSms, bItem.name, bItem.last4, bItem.smsKeyword)) {
       bank = bItem.name;
+      matchedConfiguredBank = true;
       break;
+    }
+  }
+
+  if (!matchedConfiguredBank) {
+    var knownBanks = [
+      [/\\baxis\\s*bank\\b|-\\s*axis\\b/i, "Axis Bank"],
+      [/\\bhdfc\\s*bank\\b|-\\s*hdfc\\b/i, "HDFC Bank"],
+      [/\\bicici\\s*bank\\b|-\\s*icici\\b/i, "ICICI Bank"],
+      [/\\bfederal\\s*bank\\b|-\\s*federal\\b/i, "Federal Bank"],
+      [/\\b(?:sbi|state\\s*bank(?:\\s+of\\s+india)?)\\b/i, "SBI"],
+      [/\\bkotak(?:\\s+mahindra)?\\s*bank\\b|-\\s*kotak\\b/i, "Kotak Bank"],
+      [/\\bidfc\\s*first(?:\\s*bank)?\\b/i, "IDFC First Bank"],
+      [/\\bindusind(?:\\s*bank)?\\b/i, "IndusInd Bank"],
+      [/\\byes\\s*bank\\b/i, "Yes Bank"],
+      [/\\bpunjab\\s*national\\s*bank\\b|\\bpnb\\b/i, "PNB"],
+      [/\\bbank\\s*of\\s*baroda\\b|\\bbob\\b/i, "Bank of Baroda"],
+      [/\\bcanara\\s*bank\\b/i, "Canara Bank"],
+      [/\\bunion\\s*bank\\b/i, "Union Bank"],
+      [/\\brbl\\s*bank\\b/i, "RBL Bank"],
+      [/\\bau\\s*(?:small\\s*finance\\s*)?bank\\b/i, "AU Bank"],
+      [/\\bhsbc\\b/i, "HSBC"],
+      [/\\bstandard\\s*chartered\\b/i, "Standard Chartered"]
+    ];
+    for (var kb = 0; kb < knownBanks.length; kb++) {
+      if (knownBanks[kb][0].test(cleanSms)) {
+        bank = knownBanks[kb][1];
+        break;
+      }
     }
   }
 
@@ -917,6 +954,11 @@ function extractMerchant_(cleanSms) {
   var infoMatch = cleanSms.match(/(?:info(?:\\s*[:\\-]\\s*|\\s+|(?=[A-Z]))|vpa\\s+)([a-zA-Z0-9\\s\\.\\-_&@\\/]+?)(?=\\s+on\\s+|\\s+ref|\\s+upi|\\s+avl|\\s+bal|\\s+limit|\\s+not\\s+you|\\.|,|$)/i);
   if (infoMatch && tidy(infoMatch[1])) {
     return tidy(infoMatch[1]);
+  }
+
+  var towardsMatch = cleanSms.match(/\\btowards\\s+([A-Za-z0-9][A-Za-z0-9 &._'-]{1,42}?)(?=\\s+(?:for|on|via|with|ref|upi|umrn|dated)\\b|[.,;\\r\\n]|$)/i);
+  if (towardsMatch && tidy(towardsMatch[1])) {
+    return tidy(towardsMatch[1]);
   }
 
   var atToFrom = cleanSms.match(/\\b(?:at|to|from|by)\\s+([A-Za-z0-9][A-Za-z0-9 &._'-]{1,42}?)(?=\\s+(?:on|via|ref|upi|avl|for|dated)\\b|[.,;\\r\\n]|$)/i);
