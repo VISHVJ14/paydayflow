@@ -1013,8 +1013,8 @@ export async function fetchSyncedFinanceData(
     }
   }
 
-  // Credit Facilities M1:P4 (rows 2..4 -> indices 1..3)
-  const creditFacilities: CreditFacilityStatus[] = [1, 2, 3].map((rIdx, i) => {
+  // Credit Facilities M1:P4 (rows 2..4 -> indices 1..3) + any extra cards (4+)
+  const primaryCreditFacilities: CreditFacilityStatus[] = [1, 2, 3].map((rIdx, i) => {
     const row = ccGrid[rIdx] || [];
     const name = String(row[0] || config.creditFacilities[i]?.name || `Card ${i + 1}`);
     const spent = parseSheetNum(row[1]);
@@ -1029,6 +1029,31 @@ export async function fetchSyncedFinanceData(
       isBnpl: Boolean(config.creditFacilities[i]?.isBnpl),
     };
   });
+
+  const extraCreditFacilities: CreditFacilityStatus[] = (config.extraCreditFacilities || [])
+    .filter((f) => f.enabled && f.name.trim())
+    .map((fac) => {
+      const spent = transactions
+        .filter(
+          (t) =>
+            t.type === "Debit" &&
+            t.category !== "Internal Transfer" &&
+            t.bank.toLowerCase() === fac.name.toLowerCase()
+        )
+        .reduce((s, t) => s + t.amount, 0);
+      const limit = Number(fac.limit) || 0;
+      const utilization = limit > 0 ? Math.round((spent / limit) * 1000) / 10 : 0;
+      return {
+        name: fac.name,
+        spent,
+        limit,
+        utilization,
+        available: Math.max(0, limit - spent),
+        isBnpl: Boolean(fac.isBnpl),
+      };
+    });
+
+  const creditFacilities = [...primaryCreditFacilities, ...extraCreditFacilities];
 
   // Helper to read relative row from M8:P44 (row 8 is index 0)
   const allocRow = (sheetRow: number) => allocGrid[sheetRow - 8] || [];

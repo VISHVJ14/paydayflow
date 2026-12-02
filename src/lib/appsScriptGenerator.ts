@@ -24,7 +24,10 @@ export function generateAppsScriptManifest(timezone: string): string {
 export function generateAppsScript(config: UserConfig): string {
   const safeJson = (val: unknown) => JSON.stringify(val);
 
-  const enabledFacilities = config.creditFacilities
+  const enabledFacilities = [
+    ...config.creditFacilities,
+    ...(config.extraCreditFacilities || []),
+  ]
     .filter((f) => f.enabled && f.name.trim())
     .map((f) => ({
       name: f.name.trim(),
@@ -217,7 +220,8 @@ function doPost(e) {
       var passThroughMatched = tryAutoMatchPassThrough(targetSheet, newRowIndex);
 
       return jsonResponse_({
-        status: "logged",
+        status: "success",
+        type: "manual_entry",
         action: "manual_entry",
         sheet: targetSheet.getName(),
         row: newRowIndex,
@@ -252,7 +256,7 @@ function doPost(e) {
 
     if (isDuplicateTransaction(smsSheet, parsed)) {
       return jsonResponse_({
-        status: "duplicate",
+        status: "duplicate_skipped",
         sheet: smsSheet.getName(),
         message: "Duplicate SMS or 12-digit reference detected in last 60 rows"
       });
@@ -273,11 +277,13 @@ function doPost(e) {
     var matched = tryAutoMatchPassThrough(smsSheet, insertedRow);
 
     return jsonResponse_({
-      status: "logged",
+      status: "success",
+      type: "sms",
       action: "sms",
       sheet: smsSheet.getName(),
       row: insertedRow,
       passThroughMatched: matched,
+      parsed: parsed,
       transaction: parsed
     });
   } catch (err) {
@@ -372,7 +378,8 @@ function createMonthTabWithCarryForward(ss, targetTabName, prevTabName) {
       quotedPrev + "!F2:F500, " +
       quotedPrev + "!C2:C500, \\"Debit\\", " +
       quotedPrev + "!G2:G500, \\"<>Credit Card\\", " +
-      quotedPrev + "!G2:G500, \\"<>Credit Line\\"))";
+      quotedPrev + "!G2:G500, \\"<>Credit Line\\", " +
+      quotedPrev + "!E2:E500, \\"<>Amazon pay later\\"))";
 
     newSheet.getRange("A2:H2").setValues([[
       firstDayIso,
@@ -431,23 +438,42 @@ function isDuplicateTransaction(sheet, parsed) {
 }
 
 /**
- * 48-Hour Pass-Through Auto-Matcher for a newly inserted row.
+ * 48-Hour Pass-Through Auto-Matcher (3-tuple score: diffDays, bankPenalty, distance).
  */
+function isBetterScore_(a, b) {
+  for (var k = 0; k < a.length; k++) {
+    if (a[k] < b[k]) return true;
+    if (a[k] > b[k]) return false;
+  }
+  return false;
+}
+
+function isEligibleForPassThrough_(row) {
+  var type = String(row[2] || "").trim();
+  var category = String(row[3] || "").trim();
+  var merchant = String(row[4] || "").trim().toLowerCase();
+  var amount = Number(row[5]) || 0;
+  var mode = String(row[6] || "").trim();
+
+  if (type !== "Credit" && type !== "Debit") return false;
+  if (amount <= 0) return false;
+  if (PROTECTED_CATEGORIES.indexOf(category) !== -1) return false;
+  if (PROTECTED_MODES.indexOf(mode) !== -1) return false;
+  if (merchant === "amazon pay later") return false;
+  return true;
+}
+
 function tryAutoMatchPassThrough(sheet, newRowIndex) {
   if (!newRowIndex || newRowIndex < 2) return false;
 
   var rowVals = sheet.getRange(newRowIndex, 1, 1, 8).getValues()[0];
+  if (!isEligibleForPassThrough_(rowVals)) return false;
+
   var newDate = toDateOnly_(rowVals[0]);
-  var newBank = String(rowVals[1] || "").trim();
+  var newBank = String(rowVals[1] || "").trim().toLowerCase();
   var newType = String(rowVals[2] || "").trim();
-  var newCategory = String(rowVals[3] || "").trim();
   var newMerchant = String(rowVals[4] || "").trim();
   var newAmount = Number(rowVals[5]) || 0;
-  var newMode = String(rowVals[6] || "").trim();
-
-  if (newAmount <= 0) return false;
-  if (PROTECTED_CATEGORIES.indexOf(newCategory) !== -1) return false;
-  if (PROTECTED_MODES.indexOf(newMode) !== -1) return false;
 
   var lastRow = getLastDataRowInLog_(sheet);
   var startRow = Math.max(2, lastRow - 59);
@@ -456,32 +482,29 @@ function tryAutoMatchPassThrough(sheet, newRowIndex) {
 
   var rows = sheet.getRange(startRow, 1, numRows, 8).getValues();
   var bestCandidateRow = -1;
-  var bestScore = -1;
+  var bestScore = [999, 999, 999];
 
-  for (var i = 0; i < rows.length; i++) {
+  for (var i = rows.length - 1; i >= 0; i--) {
     var candidateRowNum = startRow + i;
     if (candidateRowNum === newRowIndex) continue;
+    if (!isEligibleForPassThrough_(rows[i])) continue;
 
     var candDate = toDateOnly_(rows[i][0]);
-    var candBank = String(rows[i][1] || "").trim();
+    var candBank = String(rows[i][1] || "").trim().toLowerCase();
     var candType = String(rows[i][2] || "").trim();
-    var candCategory = String(rows[i][3] || "").trim();
     var candAmount = Number(rows[i][5]) || 0;
-    var candMode = String(rows[i][6] || "").trim();
 
     if (candType === newType) continue;
-    if (PROTECTED_CATEGORIES.indexOf(candCategory) !== -1) continue;
-    if (PROTECTED_MODES.indexOf(candMode) !== -1) continue;
     if (Math.abs(candAmount - newAmount) > 0.01) continue;
 
     var dayDiff = Math.abs((newDate.getTime() - candDate.getTime()) / (1000 * 60 * 60 * 24));
     if (dayDiff > CONFIG.PASS_THROUGH_WINDOW_DAYS) continue;
 
-    var score = 0;
-    if (dayDiff === 0) score += 2;
-    if (candBank && newBank && candBank.toLowerCase() === newBank.toLowerCase()) score += 1;
+    var bankPenalty = (candBank && newBank && candBank === newBank) ? 0 : 1;
+    var distance = Math.abs(candidateRowNum - newRowIndex);
+    var score = [dayDiff, bankPenalty, distance];
 
-    if (score > bestScore) {
+    if (isBetterScore_(score, bestScore)) {
       bestScore = score;
       bestCandidateRow = candidateRowNum;
     }
@@ -557,12 +580,41 @@ function parseBankSMS(rawSms, txDate) {
     return skipResult("Statement due reminder skipped");
   }
 
-  if (/\\b(payment of .* received|thank you for .* payment|received towards your .* card|payment received for .* card)\\b/i.test(sms)) {
+  if (/\\b(payment of .* received|payment of .* has been received|received payment against your|payment received on your|thank you for paying|thank you for .* payment|repayment.*received|bill.*paid successfully|received towards your .* card|payment received for .* card)\\b/i.test(sms)) {
     return skipResult("Credit card payment confirmation skipped");
   }
 
   // Strip footer BEFORE extracting amount or merchant name
   var cleanSms = sms.split(FOOTER_SPLIT_REGEX)[0].trim();
+
+  // Check BNPL / Pay Later spend (e.g. "availing pay later credit")
+  var lowerClean = cleanSms.toLowerCase();
+  var amtPreMatch = cleanSms.match(/(?:INR|Rs\\.?|₹)\\s*([0-9,]+(?:\\.[0-9]{1,2})?)/i);
+  var amtPre = amtPreMatch ? parseFloat(amtPreMatch[1].replace(/,/g, "")) : 0;
+  if (
+    amtPre > 0 &&
+    (lowerClean.indexOf("availing pay later credit") !== -1 ||
+      (lowerClean.indexOf("pay later") !== -1 && lowerClean.indexOf("axio") !== -1 && !/\\b(repayment|bill paid|paid towards)\\b/i.test(lowerClean)))
+  ) {
+    var bnplBank = "Amazon Pay Later";
+    for (var bi = 0; bi < CONFIG.CREDIT_FACILITIES.length; bi++) {
+      if (CONFIG.CREDIT_FACILITIES[bi].isBnpl) {
+        bnplBank = CONFIG.CREDIT_FACILITIES[bi].name;
+        break;
+      }
+    }
+    return {
+      skipped: false,
+      date: dateStr,
+      bank: bnplBank,
+      type: "Debit",
+      category: "Shopping",
+      merchant: "Amazon pay later",
+      amount: amtPre,
+      mode: "Credit Line",
+      rawSms: sms
+    };
+  }
 
   // Check Debit keywords BEFORE Credit keywords (with RD/acct closure override)
   var type = "Debit";
@@ -651,15 +703,21 @@ function categorizeTransaction(merchant, cleanSms, type, bank, mode) {
   var isCardSpendMode = mode === "Credit Card" || mode === "Credit Line";
   if (
     !isCardSpendMode &&
-    /\\b(credit card bill|cc bill|card payment|credit card payment|pay later bill|bnpl bill|billdesk.*card|cred\\s*pay|cred\\.club)\\b/i.test(haystack)
+    /\\b(credit card bill|cc bill|card payment|credit card payment|pay later bill|bnpl bill|billdesk.*card|cred club|cred\\s*pay|cred\\.club|cheq|bharat bill|bbps|fpl technologies|bobcard)\\b/i.test(haystack)
   ) {
     return "Internal Transfer";
   }
 
   if (type === "Credit") {
-    var salaryRe = CONFIG.SALARY_SMS_KEYWORD
-      ? new RegExp("\\\\b" + escapeRegex_(CONFIG.SALARY_SMS_KEYWORD) + "\\\\b|\\\\bsalary\\\\b|\\\\bpayroll\\\\b", "i")
-      : /\\bsalary\\b|\\bpayroll\\b/i;
+    var salaryParts = ["salary", "payroll"];
+    if (CONFIG.SALARY_SMS_KEYWORD) {
+      var rawSal = CONFIG.SALARY_SMS_KEYWORD.split(",");
+      for (var sk = 0; sk < rawSal.length; sk++) {
+        var kw = rawSal[sk].trim();
+        if (kw) salaryParts.push(escapeRegex_(kw));
+      }
+    }
+    var salaryRe = new RegExp("\\\\b(" + salaryParts.join("|") + ")\\\\b", "i");
     if (salaryRe.test(haystack)) return "Salary";
     if (/\\b(refund|cashback|reversal|reversed|reward credit)\\b/i.test(haystack)) return "Refund / Cashback";
     if (/\\b(dividend|rd|fd|fixed deposit|post office|ippb|nsc|kvp|ppf|nps|sgb|sip|mutual fund|redemption)\\b/i.test(haystack)) return "RD / SIP / Investments";
@@ -805,6 +863,8 @@ function detectBankAndMode_(cleanSms) {
   else if (/\\bupi\\b/i.test(cleanSms)) mode = "UPI";
   else if (/\\bimps\\b/i.test(cleanSms)) mode = "IMPS";
   else if (/\\bneft\\b/i.test(cleanSms)) mode = "NEFT";
+  else if (/\\brtgs\\b/i.test(cleanSms)) mode = "RTGS";
+  else if (/\\batm\\b/i.test(cleanSms)) mode = "ATM";
   else if (/\\bauto[- ]?debit\\b|\\bnach\\b|\\bmandate\\b/i.test(cleanSms)) mode = "Auto-Debit";
 
   return { bank: bank, mode: mode };
@@ -854,7 +914,7 @@ function extractMerchant_(cleanSms) {
     return tidy(spentAt[1]);
   }
 
-  var infoMatch = cleanSms.match(/\\bInfo[:\\s-]+([^.\\r\\n]+)/i);
+  var infoMatch = cleanSms.match(/(?:info(?:\\s*[:\\-]\\s*|\\s+|(?=[A-Z]))|vpa\\s+)([a-zA-Z0-9\\s\\.\\-_&@\\/]+?)(?=\\s+on\\s+|\\s+ref|\\s+upi|\\s+avl|\\s+bal|\\s+limit|\\s+not\\s+you|\\.|,|$)/i);
   if (infoMatch && tidy(infoMatch[1])) {
     return tidy(infoMatch[1]);
   }

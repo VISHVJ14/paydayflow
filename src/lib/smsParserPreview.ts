@@ -97,19 +97,21 @@ export function categorizeTransaction(
   const isCardSpendMode = mode === "Credit Card" || mode === "Credit Line";
   if (
     !isCardSpendMode &&
-    /\b(credit card bill|cc bill|card payment|credit card payment|pay later bill|bnpl bill|billdesk.*card|cred\s*pay|cred\.club)\b/i.test(
+    /\b(credit card bill|cc bill|card payment|credit card payment|pay later bill|bnpl bill|billdesk.*card|cred club|cred\s*pay|cred\.club|cheq|bharat bill|bbps|fpl technologies|bobcard)\b/i.test(
       haystack
     )
   ) {
     return "Internal Transfer";
   }
 
-  // 3. Salary credit check
+  // 3. Salary credit check (supports comma-separated salary keywords)
   if (type === "Credit") {
-    const salaryKw = (config.salarySmsKeyword || "SALARY").trim();
-    const salaryRegex = salaryKw
-      ? new RegExp(`\\b${escapeRegex(salaryKw)}\\b|\\bsalary\\b|\\bpayroll\\b`, "i")
-      : /\bsalary\b|\bpayroll\b/i;
+    const rawSalaryKws = (config.salarySmsKeyword || "SALARY")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const salaryParts = [...rawSalaryKws.map(escapeRegex), "salary", "payroll"];
+    const salaryRegex = new RegExp(`\\b(${salaryParts.join("|")})\\b`, "i");
 
     if (salaryRegex.test(haystack)) {
       return "Salary";
@@ -314,9 +316,13 @@ function detectBankAndMode(
     }
   }
 
-  // 2. Check enabled Credit Cards / BNPL (unless explicitly a Debit Card SMS)
+  // 2. Check enabled Credit Cards / BNPL (primary 3 + extra cards, unless explicitly a Debit Card SMS)
+  const allCreditFacilities = [
+    ...config.creditFacilities,
+    ...(config.extraCreditFacilities || []),
+  ];
   if (!isExplicitDebitCard) {
-    for (const facility of config.creditFacilities) {
+    for (const facility of allCreditFacilities) {
       if (!facility.enabled) continue;
       const kwMatch =
         facility.smsKeyword &&
@@ -553,7 +559,10 @@ export function parseManualEntryPreview(
 
   // Check if Card was toggled or note mentions an enabled card/BNPL
   const lowerNote = cleanNote.toLowerCase();
-  const enabledFacilities = config.creditFacilities.filter((f) => f.enabled);
+  const enabledFacilities = [
+    ...config.creditFacilities,
+    ...(config.extraCreditFacilities || []),
+  ].filter((f) => f.enabled);
 
   if (input.preferredType === "Card" && enabledFacilities.length > 0) {
     const matched =
@@ -614,5 +623,67 @@ export function parseManualEntryPreview(
     amount: numericAmount,
     mode,
     isSalaryCredit: category === "Salary" && type === "Credit",
+  };
+}
+
+/**
+ * Extracts the best unique keyword from an SMS so users don't have to figure it out manually.
+ */
+export function extractSuggestedKeyword(rawSms: string, config: UserConfig): string {
+  const clean = stripSmsFooter(rawSms);
+  if (!clean) return "";
+
+  const parsed = parseBankSMSPreview(rawSms, config);
+  if (
+    !parsed.skipped &&
+    parsed.merchant &&
+    parsed.merchant !== "Bank Transaction" &&
+    parsed.merchant.length >= 3
+  ) {
+    return parsed.merchant;
+  }
+
+  const infoMatch = clean.match(/\bInfo[:\s-]+([A-Za-z0-9*/._-]{3,28})/i);
+  if (infoMatch?.[1]) return infoMatch[1].trim();
+
+  const maskedCard = clean.match(/(?:XX|X|\*|ending\s+)(\d{4})\b/i);
+  if (maskedCard?.[1]) return maskedCard[1];
+
+  const words = clean
+    .replace(/(?:INR|Rs\.?|₹)\s*[0-9,.]+/gi, " ")
+    .split(/[\s,;:/()]+/)
+    .map((w) => w.trim())
+    .filter(
+      (w) =>
+        w.length >= 4 &&
+        !/^(debited|credited|spent|paid|from|with|your|bank|card|account|acct|date|avbl|avil|this|that|towards)$/i.test(
+          w
+        )
+    );
+
+  return words[0] || "";
+}
+
+/**
+ * Validates that every comma-separated keyword entered by the user actually appears inside the pasted SMS.
+ */
+export function validateKeywordAgainstSms(
+  keyword: string,
+  sms: string
+): { valid: boolean; missingKeywords: string[] } {
+  const trimmedSms = sms.trim().toLowerCase();
+  const parts = keyword
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  if (parts.length === 0) {
+    return { valid: false, missingKeywords: [] };
+  }
+
+  const missingKeywords = parts.filter((p) => !trimmedSms.includes(p.toLowerCase()));
+  return {
+    valid: missingKeywords.length === 0,
+    missingKeywords,
   };
 }

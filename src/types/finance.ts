@@ -131,6 +131,7 @@ export interface UserConfig {
   selfMobileLast5: string;
   extraBanks?: ExtraBankConfig[];
   creditFacilities: [CreditFacilityConfig, CreditFacilityConfig, CreditFacilityConfig];
+  extraCreditFacilities?: CreditFacilityConfig[];
   rolloverDay: number;
   salarySmsKeyword: string;
   recurringBills: RecurringBillConfig[];
@@ -290,6 +291,7 @@ export const DEFAULT_USER_CONFIG: UserConfig = {
       isBnpl: true,
     },
   ],
+  extraCreditFacilities: [],
   rolloverDay: 25,
   salarySmsKeyword: "SALARY",
   recurringBills: [

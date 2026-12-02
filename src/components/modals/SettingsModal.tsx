@@ -31,10 +31,10 @@ interface SettingsModalProps {
 
 const SHORTCUT_MANUAL =
   process.env.NEXT_PUBLIC_SHORTCUT_MANUAL_URL ||
-  "https://www.icloud.com/shortcuts/6f8209d8c0ab44e1933bb6e035636061";
+  "https://www.icloud.com/shortcuts/f4eaeaf6b54e4b07b282f4c193d44d6f";
 const SHORTCUT_SMS =
   process.env.NEXT_PUBLIC_SHORTCUT_SMS_URL ||
-  "https://www.icloud.com/shortcuts/817b1a132efd495589984b9ecda92c93";
+  "https://www.icloud.com/shortcuts/f4eaeaf6b54e4b07b282f4c193d44d6f";
 
 export function SettingsModal({
   open,
@@ -231,7 +231,7 @@ export function SettingsModal({
                   className="inline-flex w-full items-center justify-center gap-2 rounded-2xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] py-2.5 text-xs font-bold text-[var(--pf-text)] transition hover:border-emerald-500/40"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
-                  <span>Edit Onboarding & Shortcuts Setup</span>
+                  <span>Add Card / Bank / FD / SMS Pattern & Update Script</span>
                 </button>
 
                 <button

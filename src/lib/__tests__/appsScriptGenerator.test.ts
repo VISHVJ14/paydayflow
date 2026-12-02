@@ -55,7 +55,10 @@ const TEST_CONFIG: UserConfig = {
   ],
 };
 
-function createMockSpreadsheetHarness(initialTabs: Record<string, unknown[][]> = {}) {
+function createMockSpreadsheetHarness(
+  initialTabs: Record<string, unknown[][]> = {},
+  configOverride: UserConfig = TEST_CONFIG
+) {
   const sheets = new Map<
     string,
     {
@@ -213,7 +216,7 @@ function createMockSpreadsheetHarness(initialTabs: Record<string, unknown[][]> =
     },
   };
 
-  const code = generateAppsScript(TEST_CONFIG);
+  const code = generateAppsScript(configOverride);
   vm.runInNewContext(code, context);
 
   return {
@@ -368,7 +371,7 @@ describe("appsScriptGenerator", () => {
         },
       }) as string
     ) as { status: string; transaction: { mode: string; bank: string; category: string } };
-    expect(rawPostRes.status).toBe("logged");
+    expect(rawPostRes.status).toBe("success");
     expect(rawPostRes.transaction.bank).toBe("HDFC Bank");
     expect(rawPostRes.transaction.mode).toBe("Debit Card");
     expect(rawPostRes.transaction.category).toBe("Health");
@@ -379,5 +382,44 @@ describe("appsScriptGenerator", () => {
       new Date(2026, 11, 2)
     ) as { category: string };
     expect(fdParsed.category).toBe("RD / SIP / Investments");
+
+    // BNPL 'availing pay later credit' phrasing detection + 4th+ credit card (extraCreditFacilities)
+    const extraHarness = createMockSpreadsheetHarness(
+      {},
+      {
+        ...TEST_CONFIG,
+        creditFacilities: [
+          TEST_CONFIG.creditFacilities[0],
+          TEST_CONFIG.creditFacilities[1],
+          { ...TEST_CONFIG.creditFacilities[2], enabled: true },
+        ],
+        extraCreditFacilities: [
+          {
+            id: "cc-extra-1",
+            enabled: true,
+            name: "Axis Ace",
+            last4: "7744",
+            smsKeyword: "Axis Ace",
+            limit: 120000,
+            isBnpl: false,
+          },
+        ],
+      }
+    );
+
+    const bnplParsed = extraHarness.ctx.parseBankSMS(
+      "Thank you for availing pay later credit of Rs.1,299.00 on Amazon Pay Later on 01-12-26.",
+      new Date(2026, 11, 2)
+    ) as { mode: string; bank: string };
+    expect(bnplParsed.mode).toBe("Credit Line");
+    expect(bnplParsed.bank).toBe("Amazon Pay Later");
+
+    const extraCardParsed = extraHarness.ctx.parseBankSMS(
+      "INR 1,450.00 spent on Axis Ace Credit Card XX7744 at Swiggy Instamart.",
+      new Date(2026, 11, 2)
+    ) as { bank: string; mode: string; category: string };
+    expect(extraCardParsed.bank).toBe("Axis Ace");
+    expect(extraCardParsed.mode).toBe("Credit Card");
+    expect(extraCardParsed.category).toBe("Food & Groceries");
   });
 });

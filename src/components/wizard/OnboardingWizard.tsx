@@ -38,9 +38,14 @@ import {
   WebhookTestResult,
 } from "@/lib/googleApi";
 import { generateAppsScript } from "@/lib/appsScriptGenerator";
-import { parseBankSMSPreview } from "@/lib/smsParserPreview";
+import {
+  extractSuggestedKeyword,
+  parseBankSMSPreview,
+  validateKeywordAgainstSms,
+} from "@/lib/smsParserPreview";
 import {
   ALL_CATEGORIES,
+  CreditFacilityConfig,
   DepositVehicleType,
   PAYMENT_MODES,
   ProvisioningState,
@@ -60,10 +65,10 @@ interface OnboardingWizardProps {
 
 const SHORTCUT_MANUAL =
   process.env.NEXT_PUBLIC_SHORTCUT_MANUAL_URL ||
-  "https://www.icloud.com/shortcuts/6f8209d8c0ab44e1933bb6e035636061";
+  "https://www.icloud.com/shortcuts/f4eaeaf6b54e4b07b282f4c193d44d6f";
 const SHORTCUT_SMS =
   process.env.NEXT_PUBLIC_SHORTCUT_SMS_URL ||
-  "https://www.icloud.com/shortcuts/817b1a132efd495589984b9ecda92c93";
+  "https://www.icloud.com/shortcuts/f4eaeaf6b54e4b07b282f4c193d44d6f";
 
 const SAMPLE_SMS_LIST = [
   {
@@ -130,11 +135,13 @@ export function OnboardingWizard({
   const [copiedKeyword, setCopiedKeyword] = useState<string | null>(null);
   const [pingStatus, setPingStatus] = useState<"idle" | "testing" | "ok" | "error">("idle");
   const [pingDetails, setPingDetails] = useState<WebhookTestResult | null>(null);
+  const [trainSmsText, setTrainSmsText] = useState("");
   const [ruleKeywordDraft, setRuleKeywordDraft] = useState("");
   const [ruleBankDraft, setRuleBankDraft] = useState("");
   const [ruleTypeDraft, setRuleTypeDraft] = useState<TransactionType>("Debit");
   const [ruleModeDraft, setRuleModeDraft] = useState("UPI");
   const [ruleCategoryDraft, setRuleCategoryDraft] = useState<TransactionCategory>("Variable Expenses");
+  const [ruleValidationError, setRuleValidationError] = useState<string | null>(null);
   const [newTagName, setNewTagName] = useState("");
   const [newTagCategory, setNewTagCategory] = useState<TransactionCategory>("Variable Expenses");
   const [newTagKeywords, setNewTagKeywords] = useState("");
@@ -265,6 +272,12 @@ export function OnboardingWizard({
       setProvisioning(nextProv);
       setProvisionStatus("done");
       await handleCopyWebhook(deployed.webAppUrl);
+
+      // Immediately verify & run ?setup=1 so current month tab + trigger activate right away
+      setPingStatus("testing");
+      const verifyRes = await testWebhookConnection(deployed.webAppUrl);
+      setPingDetails(verifyRes);
+      setPingStatus(verifyRes.ok ? "ok" : "error");
     } catch (err) {
       setProvisionStatus("idle");
       if (err instanceof TemplateCopyRestrictedError) {
@@ -715,108 +728,198 @@ export function OnboardingWizard({
             </div>
           )}
 
-          {/* STEP 2: Credit Cards & BNPL (up to 3) */}
+          {/* STEP 2: Credit Cards & BNPL (Toggleable + Unlimited Extra Cards) */}
           {step === 2 && (
             <div className="space-y-3">
-              <p className="text-xs text-[var(--pf-muted)]">
-                Configure up to 3 Credit Cards or BNPL lines. Toggle off any unused slots.
-              </p>
-
-              {config.creditFacilities.map((fac, idx) => (
-                <div
-                  key={fac.id}
-                  className={`rounded-2xl border p-4 transition ${
-                    fac.enabled
-                      ? "border-[var(--pf-border)] bg-[var(--pf-subtle)]"
-                      : "border-dashed border-[var(--pf-border)] opacity-60"
-                  }`}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-[var(--pf-muted)]">
+                  Use the switch on each card to turn it ON or OFF. Need more than 3 cards? Add extra cards below.
+                </p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setConfig({
+                      ...config,
+                      extraCreditFacilities: [
+                        ...(config.extraCreditFacilities || []),
+                        {
+                          id: `cc-extra-${Date.now()}`,
+                          enabled: true,
+                          name: "",
+                          last4: "",
+                          smsKeyword: "",
+                          limit: 50000,
+                          isBnpl: false,
+                        },
+                      ],
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <CreditCard className="h-4 w-4 text-emerald-600" />
-                      <span className="text-xs font-extrabold text-[var(--pf-text)]">
-                        Slot {idx + 1}
-                      </span>
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add Card / BNPL</span>
+                </button>
+              </div>
+
+              {[
+                ...config.creditFacilities.map((fac, idx) => ({ fac, isExtra: false, idx })),
+                ...(config.extraCreditFacilities || []).map((fac, idx) => ({
+                  fac,
+                  isExtra: true,
+                  idx,
+                })),
+              ].map(({ fac, isExtra, idx }) => {
+                const patchCard = (patch: Partial<CreditFacilityConfig>) => {
+                  if (!isExtra) {
+                    updateFacility(idx, patch);
+                  } else {
+                    const next = [...(config.extraCreditFacilities || [])];
+                    next[idx] = { ...next[idx], ...patch };
+                    setConfig({ ...config, extraCreditFacilities: next });
+                  }
+                };
+
+                return (
+                  <div
+                    key={fac.id}
+                    className={`rounded-2xl border p-4 transition ${
+                      fac.enabled
+                        ? "border-[var(--pf-border)] bg-[var(--pf-subtle)]"
+                        : "border-dashed border-[var(--pf-border)] opacity-65"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <CreditCard className="h-4 w-4 text-emerald-600" />
+                        <span className="text-xs font-extrabold text-[var(--pf-text)]">
+                          {isExtra ? `Extra Card ${idx + 1}` : `Card Slot ${idx + 1}`}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        <label className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--pf-muted)]">
+                          <input
+                            type="checkbox"
+                            checked={fac.isBnpl}
+                            onChange={(e) => patchCard({ isBnpl: e.target.checked })}
+                            className="rounded accent-amber-500"
+                          />
+                          BNPL / Credit Line
+                        </label>
+
+                        {/* Real iOS-style Sliding Toggle Switch */}
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={fac.enabled}
+                          onClick={() => patchCard({ enabled: !fac.enabled })}
+                          className="inline-flex items-center gap-2"
+                        >
+                          <span
+                            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+                              fac.enabled
+                                ? "bg-emerald-600"
+                                : "bg-slate-300 dark:bg-slate-700"
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                                fac.enabled ? "translate-x-6" : "translate-x-1"
+                              }`}
+                            />
+                          </span>
+                          <span
+                            className={`text-[11px] font-bold ${
+                              fac.enabled
+                                ? "text-emerald-700 dark:text-emerald-400"
+                                : "text-[var(--pf-muted)]"
+                            }`}
+                          >
+                            {fac.enabled ? "Active" : "Off"}
+                          </span>
+                        </button>
+
+                        {isExtra && (
+                          <button
+                            type="button"
+                            aria-label="Remove extra card"
+                            onClick={() =>
+                              setConfig({
+                                ...config,
+                                extraCreditFacilities: (config.extraCreditFacilities || []).filter(
+                                  (_, i) => i !== idx
+                                ),
+                              })
+                            }
+                            className="text-red-500 hover:text-red-600"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-3">
-                      <label className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--pf-muted)]">
-                        <input
-                          type="checkbox"
-                          checked={fac.isBnpl}
-                          onChange={(e) => updateFacility(idx, { isBnpl: e.target.checked })}
-                          className="rounded accent-amber-500"
-                        />
-                        BNPL / Credit Line
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => updateFacility(idx, { enabled: !fac.enabled })}
-                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
-                          fac.enabled
-                            ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
-                            : "bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
-                        }`}
-                      >
-                        {fac.enabled ? "Enabled" : "Disabled"}
-                      </button>
-                    </div>
+                    {fac.enabled && (
+                      <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                        <div className="col-span-2 sm:col-span-1">
+                          <label className="text-[10px] font-bold text-[var(--pf-muted)]">
+                            Card Name
+                          </label>
+                          <input
+                            type="text"
+                            value={fac.name}
+                            onChange={(e) => patchCard({ name: e.target.value })}
+                            placeholder="e.g. SBI Cashback"
+                            className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1.5 text-xs text-[var(--pf-text)]"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-bold text-[var(--pf-muted)]">
+                            Last 4 Digits
+                          </label>
+                          <input
+                            type="text"
+                            maxLength={4}
+                            value={fac.last4}
+                            onChange={(e) => patchCard({ last4: e.target.value })}
+                            placeholder="8899"
+                            className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1.5 text-xs tabular-nums text-[var(--pf-text)]"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-bold text-[var(--pf-muted)]">
+                            SMS Keyword
+                          </label>
+                          <input
+                            type="text"
+                            value={fac.smsKeyword}
+                            onChange={(e) => patchCard({ smsKeyword: e.target.value })}
+                            placeholder="e.g. SBI Card"
+                            className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1.5 text-xs text-[var(--pf-text)]"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-bold text-[var(--pf-muted)]">
+                            Limit ({config.currencySymbol})
+                          </label>
+                          <input
+                            type="number"
+                            value={fac.limit}
+                            onChange={(e) =>
+                              patchCard({ limit: Number(e.target.value) || 0 })
+                            }
+                            className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1.5 text-xs tabular-nums text-[var(--pf-text)]"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
-
-                  {fac.enabled && (
-                    <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                      <div className="col-span-2 sm:col-span-1">
-                        <label className="text-[10px] font-bold text-[var(--pf-muted)]">Name</label>
-                        <input
-                          type="text"
-                          value={fac.name}
-                          onChange={(e) => updateFacility(idx, { name: e.target.value })}
-                          className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1.5 text-xs text-[var(--pf-text)]"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-bold text-[var(--pf-muted)]">Last 4</label>
-                        <input
-                          type="text"
-                          maxLength={4}
-                          value={fac.last4}
-                          onChange={(e) => updateFacility(idx, { last4: e.target.value })}
-                          placeholder="8899"
-                          className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1.5 text-xs tabular-nums text-[var(--pf-text)]"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-bold text-[var(--pf-muted)]">
-                          SMS Keyword
-                        </label>
-                        <input
-                          type="text"
-                          value={fac.smsKeyword}
-                          onChange={(e) => updateFacility(idx, { smsKeyword: e.target.value })}
-                          className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1.5 text-xs text-[var(--pf-text)]"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-bold text-[var(--pf-muted)]">
-                          Limit ({config.currencySymbol})
-                        </label>
-                        <input
-                          type="number"
-                          value={fac.limit}
-                          onChange={(e) =>
-                            updateFacility(idx, { limit: Number(e.target.value) || 0 })
-                          }
-                          className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] px-2.5 py-1.5 text-xs tabular-nums text-[var(--pf-text)]"
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
-          {/* STEP 3: Payday Rollover & Live SMS Tester */}
+          {/* STEP 3: Payday Rollover, Preview Simulator & Teach PaydayFlow Your SMS Patterns */}
           {step === 3 && (
             <div className="space-y-4">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -844,28 +947,31 @@ export function OnboardingWizard({
 
                 <div>
                   <label className="text-xs font-bold text-[var(--pf-text)]">
-                    Unique Salary SMS Keyword
+                    Salary SMS Keywords (comma-separated)
                   </label>
                   <input
                     type="text"
                     value={config.salarySmsKeyword}
                     onChange={(e) => setConfig({ ...config, salarySmsKeyword: e.target.value })}
-                    placeholder="e.g. SALARY or ACME CORP"
+                    placeholder="e.g. SALARY, PAYROLL, ACME CORP"
                     className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-3 py-2 text-sm text-[var(--pf-text)]"
                   />
                 </div>
               </div>
 
-              {/* Interactive Live SMS Tester */}
-              <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-4">
+              {/* Box 1: Preview Simulator (Test Only) */}
+              <div className="rounded-2xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="flex items-center gap-1.5 text-xs font-extrabold text-emerald-700 dark:text-emerald-400">
-                      <FlaskConical className="h-4 w-4" />
-                      <span>Live SMS Parser Simulator (Test Only)</span>
+                    <div className="flex items-center gap-1.5 text-xs font-extrabold text-[var(--pf-text)]">
+                      <FlaskConical className="h-4 w-4 text-emerald-600" />
+                      <span>Preview How PaydayFlow Reads an SMS</span>
+                      <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[10px] font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                        Test Only
+                      </span>
                     </div>
                     <p className="mt-0.5 text-[11px] text-[var(--pf-muted)]">
-                      No need to paste all your banks here — PaydayFlow automatically parses multi-bank UPI Debits, UPI Credits, Cards & all 13 categories. Paste 1 SMS below just to test.
+                      This box is only to preview how PaydayFlow currently reads an SMS and chooses its category. Nothing typed here is saved.
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
@@ -883,73 +989,143 @@ export function OnboardingWizard({
                 </div>
 
                 <textarea
-                  rows={3}
+                  rows={2}
                   value={sampleSms}
                   onChange={(e) => setSampleSms(e.target.value)}
-                  placeholder="Paste any real bank or credit card SMS here to verify extraction..."
+                  placeholder="Paste any SMS here just to preview what PaydayFlow extracts..."
                   className="mt-2.5 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] p-3 text-xs text-[var(--pf-text)] focus:border-emerald-500 focus:outline-none"
                 />
 
                 {parsedPreview.skipped ? (
-                  <div className="mt-2.5 rounded-xl bg-amber-100 px-3 py-2 text-xs font-semibold text-amber-900 dark:bg-amber-500/20 dark:text-amber-300">
+                  <div className="mt-2 rounded-xl bg-amber-100 px-3 py-2 text-xs font-semibold text-amber-900 dark:bg-amber-500/20 dark:text-amber-300">
                     Skipped: {parsedPreview.skipReason}
                   </div>
                 ) : (
-                  <div className="mt-2.5 space-y-3">
-                    <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
-                      <div className="rounded-xl bg-[var(--pf-surface)] p-2">
-                        <span className="text-[10px] text-[var(--pf-muted)]">Bank</span>
-                        <p className="truncate font-bold">{parsedPreview.bank}</p>
-                      </div>
-                      <div className="rounded-xl bg-[var(--pf-surface)] p-2">
-                        <span className="text-[10px] text-[var(--pf-muted)]">Type & Mode</span>
-                        <p className="truncate font-bold">
-                          {parsedPreview.type} • {parsedPreview.mode}
-                        </p>
-                      </div>
-                      <div className="rounded-xl bg-[var(--pf-surface)] p-2">
-                        <span className="text-[10px] text-[var(--pf-muted)]">Amount</span>
-                        <p className="font-extrabold tabular-nums text-emerald-600">
-                          {config.currencySymbol}
-                          {parsedPreview.amount.toLocaleString("en-IN")}
-                        </p>
-                      </div>
-                      <div className="rounded-xl bg-[var(--pf-surface)] p-2">
-                        <span className="text-[10px] text-[var(--pf-muted)]">Merchant</span>
-                        <p className="truncate font-bold">{parsedPreview.merchant}</p>
-                      </div>
-                      <div className="col-span-2 rounded-xl bg-[var(--pf-surface)] p-2">
-                        <span className="text-[10px] text-[var(--pf-muted)]">Category</span>
-                        <p className="truncate font-bold text-emerald-600 dark:text-emerald-400">
-                          {parsedPreview.category}
-                        </p>
-                      </div>
+                  <div className="mt-2 grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+                    <div className="rounded-xl bg-[var(--pf-surface)] p-2">
+                      <span className="text-[10px] text-[var(--pf-muted)]">Bank</span>
+                      <p className="truncate font-bold">{parsedPreview.bank}</p>
+                    </div>
+                    <div className="rounded-xl bg-[var(--pf-surface)] p-2">
+                      <span className="text-[10px] text-[var(--pf-muted)]">Type & Mode</span>
+                      <p className="truncate font-bold">
+                        {parsedPreview.type} • {parsedPreview.mode}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-[var(--pf-surface)] p-2">
+                      <span className="text-[10px] text-[var(--pf-muted)]">Amount</span>
+                      <p className="font-extrabold tabular-nums text-emerald-600">
+                        {config.currencySymbol}
+                        {parsedPreview.amount.toLocaleString("en-IN")}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-[var(--pf-surface)] p-2">
+                      <span className="text-[10px] text-[var(--pf-muted)]">Merchant</span>
+                      <p className="truncate font-bold">{parsedPreview.merchant}</p>
+                    </div>
+                    <div className="col-span-2 rounded-xl bg-[var(--pf-surface)] p-2">
+                      <span className="text-[10px] text-[var(--pf-muted)]">Category</span>
+                      <p className="truncate font-bold text-emerald-600 dark:text-emerald-400">
+                        {parsedPreview.category}
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Box 2: Teach PaydayFlow Your Real Bank, Card, EMI & Loan SMS Patterns */}
+              <div className="rounded-2xl border border-emerald-500/35 bg-emerald-500/5 p-4 space-y-3">
+                <div>
+                  <h3 className="text-xs font-extrabold text-emerald-800 dark:text-emerald-300">
+                    Teach PaydayFlow Your Real SMS Formats
+                  </h3>
+                  <p className="mt-1 text-[11px] leading-relaxed text-[var(--pf-muted)]">
+                    To make auto-logging 100% accurate for your accounts, paste 1 example message each for:
+                    <strong className="text-[var(--pf-text)]">
+                      {" "}UPI Debit &amp; UPI Credit (per bank), Bank Transfer Debit &amp; Credit (IMPS/NEFT), Credit Card spends &amp; bill payments (per card/BNPL), Loan / EMI payments, and RD / FD / SIP alerts.
+                    </strong>
+                  </p>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-bold text-[var(--pf-text)]">
+                    1. Paste 1 Real Bank / Card / UPI / EMI SMS Message
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={trainSmsText}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setTrainSmsText(val);
+                      setRuleValidationError(null);
+                      if (val.trim()) {
+                        const detected = parseBankSMSPreview(val, config);
+                        const suggestedKw = extractSuggestedKeyword(val, config);
+                        setRuleKeywordDraft(suggestedKw);
+                        if (!detected.skipped) {
+                          setRuleBankDraft(detected.bank);
+                          setRuleTypeDraft(detected.type);
+                          setRuleModeDraft(detected.mode);
+                          setRuleCategoryDraft(detected.category);
+                        }
+                      }
+                    }}
+                    placeholder="Paste a real SMS message here — PaydayFlow will automatically find its unique keyword and pre-fill the fields below..."
+                    className="mt-1 w-full rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] p-3 text-xs text-[var(--pf-text)] focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+
+                {trainSmsText.trim() && (
+                  <div className="space-y-2.5 rounded-xl border border-[var(--pf-border)] bg-[var(--pf-surface)] p-3">
+                    <div>
+                      <label className="text-[11px] font-bold text-[var(--pf-text)]">
+                        2. Unique Keyword Found in This SMS (Editable)
+                      </label>
+                      <input
+                        type="text"
+                        value={ruleKeywordDraft}
+                        onChange={(e) => {
+                          setRuleKeywordDraft(e.target.value);
+                          setRuleValidationError(null);
+                        }}
+                        placeholder="e.g. Swiggy, XX510, BIL*INFT*..."
+                        className="mt-1 w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-3 py-2 text-xs font-semibold text-[var(--pf-text)] focus:border-emerald-500 focus:outline-none"
+                      />
+                      <p className="mt-1 text-[10px] text-[var(--pf-muted)]">
+                        PaydayFlow uses this exact word/phrase to recognize future SMS messages like this one.
+                      </p>
                     </div>
 
-                    {/* Multi-Bank / Multi-Card Custom SMS Rule Trainer */}
-                    <div className="rounded-xl border border-emerald-500/25 bg-[var(--pf-surface)] p-3">
-                      <p className="text-[11px] font-bold text-[var(--pf-text)]">
-                        Want to teach Code.gs this SMS pattern for a specific bank, card, or category?
-                      </p>
-                      <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-5">
-                        <input
-                          type="text"
-                          value={ruleKeywordDraft}
-                          onChange={(e) => setRuleKeywordDraft(e.target.value)}
-                          placeholder={`Keyword (e.g. ${parsedPreview.merchant})`}
-                          className="col-span-2 rounded-lg border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-2.5 py-1.5 text-xs sm:col-span-2"
-                        />
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      <div>
+                        <label className="text-[10px] font-bold text-[var(--pf-muted)]">
+                          Bank / Card
+                        </label>
                         <input
                           type="text"
                           value={ruleBankDraft}
                           onChange={(e) => setRuleBankDraft(e.target.value)}
-                          placeholder={`Bank (${parsedPreview.bank})`}
-                          className="rounded-lg border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-2.5 py-1.5 text-xs"
+                          placeholder="e.g. Axis"
+                          className="mt-1 w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-2.5 py-1.5 text-xs"
                         />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-bold text-[var(--pf-muted)]">Type</label>
+                        <select
+                          value={ruleTypeDraft}
+                          onChange={(e) => setRuleTypeDraft(e.target.value as TransactionType)}
+                          className="mt-1 w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-2 py-1.5 text-xs"
+                        >
+                          <option value="Debit">Debit</option>
+                          <option value="Credit">Credit</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-bold text-[var(--pf-muted)]">Mode</label>
                         <select
                           value={ruleModeDraft}
                           onChange={(e) => setRuleModeDraft(e.target.value)}
-                          className="rounded-lg border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-2 py-1.5 text-xs"
+                          className="mt-1 w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-2 py-1.5 text-xs"
                         >
                           {PAYMENT_MODES.map((m) => (
                             <option key={m} value={m}>
@@ -957,12 +1133,17 @@ export function OnboardingWizard({
                             </option>
                           ))}
                         </select>
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-bold text-[var(--pf-muted)]">
+                          Category
+                        </label>
                         <select
                           value={ruleCategoryDraft}
                           onChange={(e) =>
                             setRuleCategoryDraft(e.target.value as TransactionCategory)
                           }
-                          className="rounded-lg border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-2 py-1.5 text-xs"
+                          className="mt-1 w-full rounded-lg border border-[var(--pf-border)] bg-[var(--pf-subtle)] px-2 py-1.5 text-xs"
                         >
                           {ALL_CATEGORIES.map((c) => (
                             <option key={c} value={c}>
@@ -971,61 +1152,62 @@ export function OnboardingWizard({
                           ))}
                         </select>
                       </div>
-
-                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-[11px]">
-                          <span className="font-semibold text-[var(--pf-muted)]">Type:</span>
-                          {(["Debit", "Credit"] as const).map((t) => (
-                            <button
-                              key={t}
-                              type="button"
-                              onClick={() => setRuleTypeDraft(t)}
-                              className={`rounded-lg px-2 py-0.5 font-bold ${
-                                ruleTypeDraft === t
-                                  ? "bg-emerald-600 text-white"
-                                  : "bg-[var(--pf-subtle)] text-[var(--pf-muted)]"
-                              }`}
-                            >
-                              {t}
-                            </button>
-                          ))}
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const kw = (ruleKeywordDraft || parsedPreview.merchant || "").trim();
-                            if (!kw) return;
-                            const nextRule = {
-                              id: `rule-${Date.now()}`,
-                              sampleSms,
-                              keyword: kw,
-                              bank: (ruleBankDraft || parsedPreview.bank).trim(),
-                              type: ruleTypeDraft,
-                              category: ruleCategoryDraft,
-                              mode: ruleModeDraft,
-                            };
-                            setConfig({
-                              ...config,
-                              customSmsRules: [...(config.customSmsRules || []), nextRule],
-                            });
-                            setRuleKeywordDraft("");
-                            setRuleBankDraft("");
-                          }}
-                          className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-500"
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                          <span>Save SMS Rule to Code.gs</span>
-                        </button>
-                      </div>
                     </div>
+
+                    {ruleValidationError && (
+                      <div className="flex items-start gap-2 rounded-xl bg-red-500/10 p-2.5 text-xs font-semibold text-red-600 dark:text-red-400">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                        <span>{ruleValidationError}</span>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const kw = ruleKeywordDraft.trim();
+                        if (!kw) {
+                          setRuleValidationError(
+                            "Please enter a unique keyword that appears inside the SMS message above."
+                          );
+                          return;
+                        }
+                        const check = validateKeywordAgainstSms(kw, trainSmsText);
+                        if (!check.valid) {
+                          setRuleValidationError(
+                            `Keyword "${check.missingKeywords.join(", ")}" does not appear in the SMS message you pasted above. Please edit it to match text inside that SMS.`
+                          );
+                          return;
+                        }
+                        const nextRule = {
+                          id: `rule-${Date.now()}`,
+                          sampleSms: trainSmsText.trim(),
+                          keyword: kw,
+                          bank: (ruleBankDraft || config.spendingBankName || "Bank").trim(),
+                          type: ruleTypeDraft,
+                          category: ruleCategoryDraft,
+                          mode: ruleModeDraft,
+                        };
+                        setConfig({
+                          ...config,
+                          customSmsRules: [...(config.customSmsRules || []), nextRule],
+                        });
+                        setTrainSmsText("");
+                        setRuleKeywordDraft("");
+                        setRuleBankDraft("");
+                        setRuleValidationError(null);
+                      }}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-500"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Save This SMS Pattern to PaydayFlow</span>
+                    </button>
                   </div>
                 )}
 
                 {(config.customSmsRules || []).length > 0 && (
-                  <div className="mt-3 space-y-1.5">
+                  <div className="space-y-1.5 pt-1">
                     <span className="text-[11px] font-bold text-[var(--pf-text)]">
-                      Saved Custom SMS Rules ({(config.customSmsRules || []).length})
+                      Saved Custom SMS Patterns ({(config.customSmsRules || []).length})
                     </span>
                     <div className="flex flex-wrap gap-1.5">
                       {(config.customSmsRules || []).map((r) => (
@@ -1035,7 +1217,7 @@ export function OnboardingWizard({
                         >
                           <span className="font-bold">{r.keyword}</span>
                           <span className="text-[var(--pf-muted)]">
-                            → {r.bank} • {r.mode} • {r.category}
+                            → {r.bank} • {r.type} • {r.mode} • {r.category}
                           </span>
                           <button
                             type="button"
@@ -1295,7 +1477,7 @@ export function OnboardingWizard({
               {/* Custom Category Tags (Sheet-safe mapping) */}
               <div className="rounded-2xl border border-[var(--pf-border)] bg-[var(--pf-subtle)] p-3.5">
                 <h3 className="text-xs font-extrabold uppercase tracking-wider text-[var(--pf-muted)]">
-                  Custom Categories & SMS Keywords (Synced to Code.gs)
+                  Custom Categories &amp; Keywords (Auto-Synced to Your Automation)
                 </h3>
                 <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-4">
                   <input
@@ -1511,8 +1693,8 @@ export function OnboardingWizard({
                   {[
                     { key: "copy", label: "1. Copy Sheet" },
                     { key: "patch", label: "2. Customize Cells" },
-                    { key: "compile", label: "3. Compile Code.gs" },
-                    { key: "deploy", label: "4. Deploy /exec" },
+                    { key: "compile", label: "3. Build Automation" },
+                    { key: "deploy", label: "4. Deploy & Start" },
                   ].map((s, idx) => {
                     const order = ["idle", "copy", "patch", "compile", "deploy", "done"];
                     const curIdx = order.indexOf(provisionStatus);
@@ -1910,20 +2092,35 @@ export function OnboardingWizard({
                   type="button"
                   disabled={step === 4 && bucketTotal !== 100}
                   onClick={async () => {
-                    if (!isDemoMode && accessToken && initialProvisioning.spreadsheetId) {
+                    if (isDemoMode || !accessToken || !initialProvisioning.spreadsheetId) {
+                      onComplete(config, initialProvisioning);
+                      return;
+                    }
+                    setStep(5);
+                    setProvisionError(null);
+                    setProvisionStatus("patch");
+                    try {
                       await syncConfigToExistingSheet(
                         accessToken,
                         initialProvisioning.spreadsheetId,
                         config,
                         initialProvisioning
-                      ).catch(() => {});
+                      );
+                      await runAutomatedProvisioning(
+                        initialProvisioning.spreadsheetId,
+                        initialProvisioning.scriptId
+                      );
+                    } catch (e) {
+                      setProvisionStatus("idle");
+                      setProvisionError(
+                        e instanceof Error ? e.message : "Failed to update Sheet & redeploy automation"
+                      );
                     }
-                    onComplete(config, initialProvisioning);
                   }}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-500/15 disabled:opacity-40 dark:text-emerald-300"
                 >
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span>Save & Sync to Sheet</span>
+                  <span>Save, Sync & Redeploy</span>
                 </button>
               )}
 

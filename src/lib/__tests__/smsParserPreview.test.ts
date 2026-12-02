@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  extractSuggestedKeyword,
   parseBankSMSPreview,
   parseManualEntryPreview,
   stripSmsFooter,
+  validateKeywordAgainstSms,
 } from "@/lib/smsParserPreview";
 import { DEFAULT_USER_CONFIG, UserConfig } from "@/types/finance";
 
@@ -212,5 +214,43 @@ describe("smsParserPreview", () => {
       richConfig
     );
     expect(customCat.category).toBe("Entertainment");
+
+    const extraCardConfig: UserConfig = {
+      ...richConfig,
+      extraCreditFacilities: [
+        {
+          id: "cc-4",
+          enabled: true,
+          name: "Axis Ace",
+          last4: "7744",
+          smsKeyword: "Axis Ace",
+          limit: 120000,
+          isBnpl: false,
+        },
+      ],
+    };
+    const extraCardRes = parseBankSMSPreview(
+      "INR 1,450.00 spent on Axis Ace Credit Card XX7744 at Swiggy Instamart.",
+      extraCardConfig
+    );
+    expect(extraCardRes.bank).toBe("Axis Ace");
+    expect(extraCardRes.mode).toBe("Credit Card");
+    expect(extraCardRes.category).toBe("Food & Groceries");
+  });
+
+  it("extracts a unique keyword from SMS and validates edited keywords against SMS text", () => {
+    const sampleSms =
+      "Rs.649.00 debited from HDFC Bank A/c XX4321 via UPI/P2M/998811223344/Spotify India.";
+    const suggested = extractSuggestedKeyword(sampleSms, TEST_CONFIG);
+    expect(suggested.toLowerCase()).toContain("spotify");
+
+    expect(validateKeywordAgainstSms(suggested, sampleSms)).toEqual({
+      valid: true,
+      missingKeywords: [],
+    });
+
+    const invalidCheck = validateKeywordAgainstSms("Spotify, Netflix", sampleSms);
+    expect(invalidCheck.valid).toBe(false);
+    expect(invalidCheck.missingKeywords).toEqual(["Netflix"]);
   });
 });
